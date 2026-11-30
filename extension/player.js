@@ -45,6 +45,7 @@ function startHls(startPosition = -1) {
   const hls = new Hls({
     workerPath: 'vendor/hls.worker.js', startPosition, ...(skipAds && { pLoader: SniffPlayerUI.adFreeLoader() }),
   });
+  if (skipAds) SniffPlayerUI.skipHiddenAds(hls, video);
   let mediaRecoveries = 0;
   let restarting = false;
   hls.on(Hls.Events.MANIFEST_PARSED, () => {

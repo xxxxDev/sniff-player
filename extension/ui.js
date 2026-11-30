@@ -643,7 +643,158 @@ globalThis.SniffPlayerUI = (() => {
     return cuts.reduce((sum, { at, length }) => (time >= at ? sum + length : sum), time);
   }
 
+  // An ad the playlist doesn't show, between discontinuities like many others put there to hide it:
+  // the video's own timestamps go straight on after it, and the ad's don't. The first timestamp of
+  // a segment is read from its start, in an MPEG transport stream that isn't encrypted.
+
+  const PROBE_BYTES = 188 * 1000;
+  const PROBE_MS = 8000;
+  const MAX_PROBES = 40;
+  const PROBES_AT_ONCE = 6;
+  const MAX_PROBES_IN_ALL = 200;
+  const SAME_TIMELINE = 0.5;
+  const TS_CLOCK = 90000;
+
+  /** The first video or audio timestamp in the start of a transport stream, in seconds, or null. */
+  function firstTimestamp(bytes) {
+    for (let at = 0; at + 188 <= bytes.length; at += 188) {
+      if (bytes[at] !== 0x47) return null;
+      const control = (bytes[at + 3] >> 4) & 3;
+      const start = at + 4 + (control & 2 ? 1 + bytes[at + 4] : 0);
+      const isPes = (bytes[at + 1] & 0x40) && (control & 1) && start + 14 <= at + 188
+        && bytes[start] === 0 && bytes[start + 1] === 0 && bytes[start + 2] === 1;
+      if (isPes && bytes[start + 3] >= 0xc0 && bytes[start + 3] <= 0xef && bytes[start + 7] & 0x80) {
+        const [a, b, c, d, e] = bytes.subarray(start + 9, start + 14);
+        return (((a >> 1) & 7) * 2 ** 30 + (b << 22) + ((c >> 1) << 15) + (d << 7) + (e >> 1)) / TS_CLOCK;
+      }
+    }
+    return null;
+  }
+
+  async function readTimestamp(url) {
+    const response = await fetch(url, { signal: AbortSignal.timeout(PROBE_MS) });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(PROBE_BYTES);
+    let length = 0;
+    while (length < PROBE_BYTES) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes.set(value.subarray(0, PROBE_BYTES - length), length);
+      length += Math.min(value.length, PROBE_BYTES - length);
+      const found = length >= 188 * 20 ? firstTimestamp(bytes.subarray(0, length)) : null;
+      if (found !== null) {
+        reader.cancel().catch(() => {});
+        return found;
+      }
+    }
+    reader.cancel().catch(() => {});
+    return firstTimestamp(bytes.subarray(0, length));
+  }
+
+  /** Skips such ads as they come, in a complete stream with its sound in the same segments. */
+  function skipHiddenAds(hls, video) {
+    const offsets = new Map(); // By discontinuity: its timestamps against the stream's time.
+    const asked = new Map(); // By discontinuity: a timestamp being read.
+    const looked = new Set();
+    const ads = []; // { from, to }: the ad's first fragment, and the video's next one.
+    let probes = 0;
+    let timer = 0;
+
+    const firstOf = (fragments, cc) => fragments.find((fragment) => fragment.cc === cc);
+    const starts = (fragments) => fragments.filter((fragment, i) => fragment.cc !== fragments[i - 1]?.cc);
+    async function offsetOf(fragment) {
+      const { cc } = fragment;
+      if (!offsets.has(cc) && !asked.has(cc)) {
+        if (probes >= MAX_PROBES_IN_ALL || (fragment.decryptdata && fragment.decryptdata.method !== 'NONE')) return null;
+        probes += 1;
+        asked.set(cc, readTimestamp(fragment.url).catch(() => null).then((time) => {
+          if (time !== null && !offsets.has(cc)) offsets.set(cc, time - fragment.start);
+        }));
+      }
+      if (!offsets.has(cc)) await asked.get(cc);
+      return offsets.get(cc) ?? null;
+    }
+
+    /** Reads several at a time, before they are looked at one by one: an ad may be seconds away. */
+    function readAhead(list, at) {
+      list.slice(at, at + PROBES_AT_ONCE).forEach(offsetOf);
+    }
+
+    /** Whether nothing shortly before a break goes straight on after it. Not sure counts as no. */
+    async function startsAnew(fragments, first) {
+      const at = offsets.get(first.cc) + first.start;
+      const earlier = starts(fragments).filter((fragment) => fragment.cc < first.cc).reverse();
+      let after = first;
+      for (let i = 0; ; i += 1) {
+        if (!earlier[i] || first.start - after.start > MAX_AD_SECONDS) return true;
+        if (i % PROBES_AT_ONCE === 0) readAhead(earlier, i);
+        const was = await offsetOf(earlier[i]);
+        if (was === null) return false;
+        if (i && Math.abs(was + after.start - at) < SAME_TIMELINE) return false;
+        after = earlier[i];
+      }
+    }
+
+    async function look(details, cc) {
+      const { fragments } = details;
+      const first = firstOf(fragments, cc);
+      if (!first || details.live || details.partList || looked.has(cc)) return;
+      looked.add(cc);
+      const before = fragments[first.sn - fragments[0].sn - 1];
+      const here = offsets.get(cc);
+      const was = before ? await offsetOf(firstOf(fragments, before.cc)) : null;
+      if (was === null || Math.abs(here - was) < SAME_TIMELINE) return;
+      // Started after an ad, this may be the video going on, and the part before it the ad.
+      const anew = startsAnew(fragments, first);
+      // Where the video goes on: the stream's time has moved by the ad's length, its own hasn't.
+      const later = starts(fragments).filter((fragment) => fragment.cc > cc);
+      for (let i = 0; i < MAX_PROBES; i += 1) {
+        const after = later[i];
+        if (!after) return;
+        const length = after.start - first.start;
+        if (length > MAX_AD_SECONDS || length > details.totalduration * (1 - MIN_MAIN_SHARE)) return;
+        if (i % PROBES_AT_ONCE === 0) readAhead(later, i);
+        const then = await offsetOf(after);
+        // A part that only goes on from the break itself isn't the video's: its timestamps may pass
+        // the same point.
+        if (then !== null && Math.abs(then - here) >= SAME_TIMELINE && Math.abs(then + length - was) < SAME_TIMELINE) {
+          if (!(await anew)) return;
+          ads.push({ from: first, to: after });
+          for (const fragment of fragments) if (fragment.cc >= cc && fragment.cc <= after.cc) looked.add(fragment.cc);
+          skip();
+          return;
+        }
+      }
+    }
+
+    function skip() {
+      clearTimeout(timer);
+      for (const { from, to } of ads) {
+        const wait = from.start - video.currentTime;
+        if (wait <= 0.05 && video.currentTime < to.start - 0.1) video.currentTime = to.start + 0.02;
+        // Between two time updates the ad would show for a moment.
+        else if (wait > 0 && wait < 1 && !video.paused) timer = setTimeout(skip, (wait * 1000) / video.playbackRate);
+      }
+    }
+    for (const type of ['timeupdate', 'seeking', 'playing']) video.addEventListener(type, skip);
+    hls.on(Hls.Events.DESTROYING, () => {
+      clearTimeout(timer);
+      for (const type of ['timeupdate', 'seeking', 'playing']) video.removeEventListener(type, skip);
+    });
+
+    hls.on(Hls.Events.INIT_PTS_FOUND, (_event, { frag, id, initPTS, timescale }) => {
+      const details = hls.levels?.[frag.level]?.details;
+      // Sound in segments of its own would be off from the video after a skip found in one of them.
+      if (id !== 'main' || !details || hls.audioTracks.length || !Number.isFinite(initPTS)) return;
+      if (frag.decryptdata && frag.decryptdata.method !== 'NONE') return;
+      offsets.set(frag.cc, initPTS / timescale);
+      look(details, frag.cc);
+    });
+  }
+
   return {
+    firstTimestamp, skipHiddenAds,
     create, AUTO, networkMessage, hlsErrorMessage, offerQualities, withoutAds, adFreeLoader, withoutAdsTime, withAdsTime,
   };
 })();

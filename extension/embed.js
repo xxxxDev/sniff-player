@@ -170,6 +170,7 @@
       ...(state.options.skipAds && { pLoader: SniffPlayerUI.adFreeLoader((cuts) => { state.cuts = cuts; }) }),
     });
     state.hls = hls;
+    if (state.options.skipAds) SniffPlayerUI.skipHiddenAds(hls, video);
     // The site's player may play the ads: its times then count them. One that skips them counts as
     // Sniff Player does, which its length shows.
     if (startAt) {
