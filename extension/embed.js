@@ -61,8 +61,8 @@
   const inFrame = window !== window.top;
   let current = null; // The swap in this frame.
   let filled = null; // The element filling the window in this frame: ours, or a child frame.
-  // After the site rebuilt its player under Sniff Player: until when, at which address, and whether
-  // it filled the window.
+  // After the site rebuilt its player under Sniff Player, or put a new video in it: until when, at
+  // which address, in which player, and whether it filled the window.
   let following = null;
 
   function tellWorker(message) {
@@ -241,6 +241,7 @@
     addSheet(player.getRootNode());
     player.before(host);
     player.setAttribute('data-sniff-hidden', '');
+    player.addEventListener('play', lostToSite, true);
     current = state;
     // A clip that turns out short, a site's intro say, goes back to the site to play on as it was.
     // Not one the person asked for with the Sniff Player button.
@@ -259,7 +260,8 @@
       fillHere(host);
     }
 
-    // A site that rebuilds its player removes ours with it, or the hidden one.
+    // A site that rebuilds its player removes ours with it, or the hidden one, or only the video in
+    // the hidden one. The new video must not play out of sight, under Sniff Player's sound.
     state.watchdog = setInterval(lostToSite, 1000);
   }
 
@@ -267,11 +269,15 @@
   // going back to the site's player: the video the new one loads soon after plays in Sniff Player.
   function lostToSite() {
     const state = current;
-    if (!state || (state.host.isConnected && state.player.isConnected)) return;
+    if (!state || (state.host.isConnected && state.player.isConnected && state.video.isConnected)) return;
     // The address it played at: a site may change it before or after taking the player away.
-    const follow = { until: Date.now() + FOLLOW_MS, href: state.href, filled: filled === state.host };
+    const follow = {
+      until: Date.now() + FOLLOW_MS, href: state.href, player: state.player, filled: filled === state.host,
+    };
     following = follow;
     restore(null, true, true);
+    // The new video may be one this page has loaded before, the last episode say.
+    tellWorker({ type: 'rebuilt', url: state.url, ms: FOLLOW_MS });
     // No new video came: this frame no longer plays Sniff Player.
     setTimeout(() => {
       if (following !== follow) return;
@@ -279,6 +285,14 @@
       if (!current) tellWorker({ type: 'gone' });
     }, FOLLOW_MS);
   }
+
+  // The files swapped in here, by URL. Going back to one, the last episode say, may read it from the
+  // browser's memory, with no request for the worker to see.
+  const filesPlayed = new Map();
+  document.addEventListener('loadedmetadata', async (event) => {
+    const message = following && filesPlayed.get(event.target.currentSrc);
+    if (message && alive() && (await findAndSwap(message)).ok) tellWorker({ type: 'swapped' });
+  }, true);
 
   // Videos handed back to the site when another took over, each with how it was swapped.
   const handedBack = new Map();
@@ -314,6 +328,7 @@
     state.ui.video.removeAttribute('src');
     state.host.remove();
     state.player.removeAttribute('data-sniff-hidden');
+    state.player.removeEventListener('play', lostToSite, true);
     state.video.removeEventListener('play', keepPaused);
     if (handOver) {
       if (!state.video.isConnected) return;
@@ -464,17 +479,20 @@
     const options = { fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true };
     lostToSite();
     // Only at the same address: a site that took its player away to show another page hasn't
-    // moved on to the next episode.
-    const follows = () => {
-      if (following && following.href !== location.href) {
+    // moved on to the next episode. Or at the same path, for a new video in the very same player.
+    const follows = (video) => {
+      if (following && following.href !== location.href
+        && !(following.href.split(/[?#]/)[0] === location.href.split(/[?#]/)[0] && following.player.isConnected)) {
         following = null;
         look.left = true;
       }
-      return !!following && following.until > Date.now();
+      if (!following || following.until <= Date.now()) return false;
+      return following.href === location.href || following.player.contains(video);
     };
     for (let tries = 0; tries < FIND_TRIES; tries += 1) {
       // A rebuilt player's video may wait for a press to play: the largest one on the page.
-      const video = findVideo(url) || (follows() ? largestVideo() : null);
+      const largest = largestVideo();
+      const video = findVideo(url) || (follows(largest) ? largest : null);
       if (video && current && (video === current.video || url === current.url)) return { ok: false };
       // Its length may not be known yet, or still be the clip's before it, so look again.
       if (video && !(video.duration >= MIN_SWAP_SECONDS)) {
@@ -486,7 +504,7 @@
         // itself: only when the page has this one video and "Play when the page loads" is on.
         if (onPress !== true) return { ok: false };
         const pressed = pressedPlay(video);
-        const followed = !pressed && follows();
+        const followed = !pressed && follows(video);
         const allowed = pressed || followed
           || (onLoad === true && allVideos().filter((each) => each.isConnected && bigEnough(each)).length === 1);
         if (!allowed) {
@@ -532,6 +550,7 @@
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message?.sniff || message.buttons) return false;
     if (message.type === 'embed') {
+      if (message.kind === 'file') filesPlayed.set(message.url, message);
       findAndSwap(message).then(sendResponse, (error) => sendResponse({ ok: false, error: String(error) }));
       return true;
     }

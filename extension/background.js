@@ -52,6 +52,7 @@ async function record(tabId, found, frameId = null) {
   seenByTab.set(tabId, seen);
   if (seen.has(found.url)) {
     seen.set(found.url, found.time);
+    if (frameId !== null) loadedAgain(tabId, frameId, found);
     // The same video loaded again by another page in a frame: it's that page's now.
     if (found.documentId) {
       updateTab(tabId, (entries) => (
@@ -72,6 +73,41 @@ async function record(tabId, found, frameId = null) {
   });
   if (added && found.kind !== 'file') inspect(tabId, found);
   if (added && frameId !== null) maybeEmbed(tabId, frameId, found);
+}
+
+// A site that put a new video in its player under Sniff Player may go back to one it has loaded
+// before, the last episode say. That one isn't new to the list, but plays in Sniff Player too. Its
+// request can come before the frame tells of the new video, so the latest is kept for a moment.
+const AGAIN_MS = 3000;
+const rebuilt = new Map(); // By tab: the frame, and until when.
+const lastAgain = new Map(); // By tab and frame: what was loaded again, by URL.
+
+function loadedAgain(tabId, frameId, found) {
+  const last = rebuilt.get(tabId);
+  if (last && last.frameId === frameId && last.until > Date.now()) {
+    rebuilt.delete(tabId);
+    maybeEmbed(tabId, frameId, found);
+    return;
+  }
+  const key = pressKey(tabId, frameId);
+  const latest = lastAgain.get(key) || new Map();
+  lastAgain.set(key, latest);
+  latest.set(found.url, { found, at: Date.now() });
+  for (const [url, again] of latest) if (again.at < Date.now() - AGAIN_MS) latest.delete(url);
+}
+
+function playerRebuilt(tabId, frameId, url, ms) {
+  const latest = [...(lastAgain.get(pressKey(tabId, frameId))?.values() || [])]
+    // What Sniff Player itself was loading doesn't count.
+    .filter((again) => again.found.url !== url && again.at >= Date.now() - AGAIN_MS)
+    .sort((a, b) => b.at - a.at)[0];
+  if (latest) maybeEmbed(tabId, frameId, latest.found);
+  else rebuilt.set(tabId, { frameId, until: Date.now() + ms });
+}
+
+function forgetRebuilt(tabId) {
+  rebuilt.delete(tabId);
+  for (const key of lastAgain.keys()) if (key.startsWith(`${tabId}:`)) lastAgain.delete(key);
 }
 
 // A request from a page's service worker has no tab, so match it back by origin. With several
@@ -391,7 +427,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     return false;
   }
-  if (message.type === 'gone') {
+  if (message.type === 'rebuilt') {
+    playerRebuilt(tabId, sender.frameId, message.url, message.ms);
+  } else if (message.type === 'gone') {
     // The site took its player away for good, without the person choosing the site's player.
     swapState(tabId).then((state) => {
       if (state.frameId !== sender.frameId) return;
@@ -442,6 +480,7 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   });
   waitingForPress.delete(pressKey(details.tabId, details.frameId));
   if (details.frameId !== 0) return;
+  forgetRebuilt(details.tabId);
   for (const key of waitingForPress.keys()) if (key.startsWith(`${details.tabId}:`)) waitingForPress.delete(key);
   const seen = seenByTab.get(details.tabId);
   seenByTab.delete(details.tabId);
@@ -452,6 +491,7 @@ chrome.webNavigation.onCommitted.addListener((details) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.session.remove(swapKey(tabId));
+  forgetRebuilt(tabId);
   for (const key of waitingForPress.keys()) if (key.startsWith(`${tabId}:`)) waitingForPress.delete(key);
   pending.delete(tabId);
   seenByTab.delete(tabId);
