@@ -317,6 +317,7 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
   if (claimed.has(tabId)) return busy();
   // Taken before anything else waits, so that the playlists of one video make one swap.
   claimed.add(tabId);
+  lookingIn.set(tabId, frameId);
   let next = null;
   try {
     const state = await swapState(tabId);
@@ -335,7 +336,6 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
       files: ['vendor/hls.min.js', 'ui.js', 'embed.js'],
     });
     const { fillOnPlay, unfillOnEnd } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd']);
-    lookingIn.set(tabId, frameId);
     const result = await chrome.tabs.sendMessage(tabId, {
       sniff: true, type: 'embed', url: found.url, kind: found.kind, title: tab.title,
       fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, onPress, onLoad,

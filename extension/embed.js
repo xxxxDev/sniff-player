@@ -494,6 +494,7 @@
       if (!following || following.until <= Date.now()) return false;
       return following.href === location.href || following.player.contains(video);
     };
+    let other = '';
     for (let tries = 0; tries < FIND_TRIES; tries += 1) {
       // A rebuilt player's video may wait for a press to play: the largest one on the page.
       const largest = largestVideo();
@@ -506,6 +507,13 @@
       }
       // The video here plays a newer file than the one looked for, which the site has left.
       if (video && video.currentSrc !== url && newerFiles.has(video.currentSrc)) return { ok: false };
+      // It plays another file: the worker may be about to name it as newer, so look once more.
+      if (video && kind === 'file' && /^https?:/.test(video.currentSrc)
+        && video.currentSrc !== url && video.currentSrc !== other) {
+        other = video.currentSrc;
+        await new Promise((resolve) => { setTimeout(resolve, FIND_INTERVAL_MS); });
+        continue;
+      }
       if (video) {
         // Only with "Use Sniff Player when you press play" on. Pressed play: swapped. Started by
         // itself: only when the page has this one video and "Play when the page loads" is on.
