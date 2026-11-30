@@ -527,7 +527,8 @@ globalThis.SniffPlayerUI = (() => {
 
   function numbered(url) {
     const match = /^(.*?)(\d+)(\.[a-z0-9]+)$/i.exec(url.pathname.split('/').pop());
-    return match && { name: match[1], number: Number(match[2]), type: match[3] };
+    // A number too long to count exactly could look like the next one.
+    return match && match[2].length < 16 ? { name: match[1], number: Number(match[2]), type: match[3] } : null;
   }
 
   /** { text, cuts }: the playlist without its ads, and each cut's place in what's left and length. */
@@ -578,6 +579,7 @@ globalThis.SniffPlayerUI = (() => {
       let end = i;
       while (end < blocks.length && all(blocks[end], (folder) => folder !== main)) end += 1;
       const ads = blocks.slice(i, end);
+      const cutsBefore = cuts.length;
       const before = blocks[i - 1]?.segments.at(-1);
       const after = blocks[end]?.segments[0];
       const last = before?.folder === main && numbered(before.url);
@@ -588,22 +590,35 @@ globalThis.SniffPlayerUI = (() => {
         // A key or header the ad sets would otherwise still apply to the video after it.
         && ['#EXT-X-KEY', '#EXT-X-MAP'].every((tag) => !has(ads, tag) || has([blocks[end]], tag))) {
         cuts.push({ at, length });
-        i = end;
       }
-      kept.push(blocks[i]);
-      at += blocks[i].seconds;
+      // The whole run goes or stays; then the block after it, unless that starts another run.
+      if (cuts.length === cutsBefore) ads.forEach((block) => { kept.push(block); at += block.seconds; });
+      if (end < blocks.length) {
+        kept.push(blocks[end]);
+        at += blocks[end].seconds;
+      }
+      i = end;
     }
     if (!cuts.length) return asIs;
     return { text: kept.map(({ lines }) => lines.join('\n')).join('\n#EXT-X-DISCONTINUITY\n'), cuts };
   }
 
-  /** The playlist loader for hls.js that leaves ads out. onCuts(cuts) hears of each playlist. */
+  /**
+   * The playlist loader for hls.js that leaves ads out. onCuts(cuts) hears what was cut. A stream of several qualities, or with its sound or subtitles in playlists of their
+   * own, stays as it is: they have to line up, and nothing makes each lose the same parts.
+   */
   function adFreeLoader(onCuts) {
+    let apart = false;
     return class extends Hls.DefaultConfig.loader {
       load(context, config, callbacks) {
         const onSuccess = (response, stats, loaded, details) => {
-          if (typeof response.data === 'string' && response.data.includes('#EXTINF:')) {
-            const { text, cuts } = withoutAds(response.data, response.url || loaded.url);
+          const { data } = response;
+          if (typeof data === 'string' && (/^#EXT-X-MEDIA:.*\bURI=/m.test(data)
+            || (data.match(/^#EXT-X-STREAM-INF:/gm) || []).length > 1)) apart = true;
+          // A master, or the one playlist of a stream without a master, comes as a manifest.
+          const own = ['manifest', 'level'].includes(loaded.type);
+          if (typeof data === 'string' && data.includes('#EXTINF:') && own && !apart) {
+            const { text, cuts } = withoutAds(data, response.url || loaded.url);
             response.data = text;
             onCuts?.(cuts);
           }
