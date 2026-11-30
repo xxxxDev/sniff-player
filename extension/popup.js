@@ -85,13 +85,20 @@ document.getElementById('manual').addEventListener('submit', (event) => {
 
 // Each setting on its own. A press of play swaps, and ads are skipped, unless the person turns that
 // off; the rest are off unless turned on. Either swap runs a script in a page only once a video is found there.
-const settings = { swapOnPress: 'swap-on-press', playInPage: 'play-in-page', fillOnPlay: 'fill-on-play', unfillOnEnd: 'unfill-on-end', skipAds: 'skip-ads' };
+const settings = { swapOnPress: 'swap-on-press', playInPage: 'play-in-page', fillOnPlay: 'fill-on-play', unfillOnEnd: 'unfill-on-end', skipAds: 'skip-ads', noAutoplay: 'no-autoplay' };
 const onUnlessOff = new Set(['swapOnPress', 'skipAds']);
 const stored = await chrome.storage.local.get(Object.keys(settings));
 for (const [name, id] of Object.entries(settings)) {
   const input = document.getElementById(id);
   input.checked = onUnlessOff.has(name) ? stored[name] !== false : stored[name] === true;
-  input.addEventListener('change', () => chrome.storage.local.set({ [name]: input.checked }));
+  input.addEventListener('change', () => {
+    chrome.storage.local.set({ [name]: input.checked });
+    // These two ask for opposite things: turning one on turns the other off.
+    const opposite = { playInPage: 'noAutoplay', noAutoplay: 'playInPage' }[name];
+    if (!opposite || !input.checked) return;
+    document.getElementById(settings[opposite]).checked = false;
+    chrome.storage.local.set({ [opposite]: false });
+  });
 }
 
 // The buttons shown on a video under the pointer. All three show unless the person turns one off.

@@ -155,6 +155,12 @@
   "playInPageHint": {
     "message": "Only on a page with a single video."
   },
+  "noAutoplay": {
+    "message": "Don't let pages start videos"
+  },
+  "noAutoplayHint": {
+    "message": "On any site. A video that starts by itself is paused until you press play."
+  },
   "tapToUnmute": {
     "message": "Click to turn the sound on"
   },

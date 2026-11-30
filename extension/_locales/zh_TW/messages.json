@@ -155,6 +155,12 @@
   "playInPageHint": {
     "message": "僅限頁面中只有一個影片時。"
   },
+  "noAutoplay": {
+    "message": "不讓網頁自動播放"
+  },
+  "noAutoplayHint": {
+    "message": "所有網站的影片都一樣，自己開始的會停住，按了才播。"
+  },
   "tapToUnmute": {
     "message": "點一下開啟聲音"
   },

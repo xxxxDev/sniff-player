@@ -655,14 +655,18 @@
   // With "Use Sniff Player when you press play" off, a press of play with "Fill the page when you
   // press play" fills the page with the site's own player. "Leave the filled page when the video
   // ends" leaves when a site's player filling the page ends, however it was filled.
-  const PLAY_SETTINGS = ['swapOnPress', 'playInPage', 'fillOnPlay', 'unfillOnEnd'];
+  const PLAY_SETTINGS = ['swapOnPress', 'playInPage', 'fillOnPlay', 'unfillOnEnd', 'noAutoplay'];
   let onPlay = null;
   function applyPlaySettings(stored) {
     const first = !onPlay;
     onPlay = {
       swapOnPress: stored.swapOnPress !== false, playInPage: stored.playInPage === true,
       fillOnPlay: stored.fillOnPlay === true, unfillOnEnd: stored.unfillOnEnd === true,
+      // "Play when the page loads" asks for the opposite.
+      noAutoplay: stored.noAutoplay === true && stored.playInPage !== true,
     };
+    // One that started before the setting was read.
+    if (first && onPlay.noAutoplay) document.querySelectorAll('video').forEach((video) => { if (!video.paused) holdBack(video); });
     if (first && onPlay.playInPage) playOnLoad();
   }
   try {
@@ -687,6 +691,40 @@
   const pressedPlay = new WeakSet();
   let lastDoubleClick = -Infinity;
   document.addEventListener('dblclick', (event) => { if (event.isTrusted) lastDoubleClick = Date.now(); }, true);
+  // "Don't let pages start videos": a video that starts without a press is paused, until the person
+  // presses something and it starts then. A press also counts for a video that begins to load soon
+  // after it, a slow next episode say. Once the person started one, its player may go on by itself.
+  const LOAD_AFTER_PRESS_MS = 30000;
+  const MAX_HOLDS = 50; // A site that answers every pause by playing again gets its way in the end.
+  const loadStarted = new WeakMap();
+  const holds = new WeakMap();
+  const mayGoOn = new WeakSet();
+  const startedPlayers = new WeakSet();
+  let lastPress = -Infinity;
+  document.addEventListener('loadstart', (event) => {
+    if (event.isTrusted) loadStarted.set(event.target, Date.now());
+  }, true);
+  function mayStart(video) {
+    if (navigator.userActivation?.isActive || mayGoOn.has(video) || startedPlayers.has(playerOf(video))) return true;
+    const loaded = loadStarted.get(video) ?? -Infinity;
+    return loaded >= lastPress && loaded - lastPress < LOAD_AFTER_PRESS_MS && Date.now() - lastPress < LOAD_AFTER_PRESS_MS;
+  }
+  function holdBack(video) {
+    // A call's other people, a camera, a shared screen.
+    if (video.srcObject instanceof MediaStream) return;
+    if (mayStart(video)) {
+      mayGoOn.add(video);
+      if (isLargeEnough(video)) startedPlayers.add(playerOf(video));
+      return;
+    }
+    const count = holds.get(video) || 0;
+    if (count >= MAX_HOLDS) return;
+    holds.set(video, count + 1);
+    video.pause();
+  }
+  document.addEventListener('play', (event) => {
+    if (event.isTrusted && onPlay?.noAutoplay && event.target instanceof HTMLVideoElement) holdBack(event.target);
+  }, true);
   // A press that started a video tells the worker, which may have a video found here waiting for
   // one. A frame fills the page around it only after a press on that player itself, not a click
   // anywhere in the frame followed by the page starting a video.
@@ -744,6 +782,7 @@
     window.addEventListener(type, (event) => {
       if (!event.isTrusted) return;
       pressedHere = true;
+      lastPress = Date.now();
       if (type === 'pointerdown') lastPointer = { time: Date.now(), target: event.composedPath()[0] || event.target };
     }, true);
   }
