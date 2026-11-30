@@ -194,6 +194,7 @@
 
   function swap(video, url, kind, pageTitle, options = {}) {
     const { fillOnPlay = false, unfillOnEnd = false, pressed = false, loaded = false } = options;
+    following = null;
     video.removeEventListener('play', swapAgain);
     handedBack.delete(video);
     const player = playerOf(video);
@@ -286,12 +287,14 @@
     }, FOLLOW_MS);
   }
 
-  // The files swapped in here, by URL. Going back to one, the last episode say, may read it from the
-  // browser's memory, with no request for the worker to see.
-  const filesPlayed = new Map();
-  document.addEventListener('loadedmetadata', async (event) => {
-    const message = following && filesPlayed.get(event.target.currentSrc);
-    if (message && alive() && (await findAndSwap(message)).ok) tellWorker({ type: 'swapped' });
+  // The files found here. Going back to one, the last episode say, may read it from the browser's
+  // memory, with no request for the worker to see. The worker decides, as for any other.
+  const filesFound = new Set();
+  // Files found while this frame was still looking for an earlier video: the site has moved on.
+  const newerFiles = new Set();
+  document.addEventListener('loadedmetadata', (event) => {
+    const url = event.target.currentSrc;
+    if (following && filesFound.has(url)) tellWorker({ type: 'fileAgain', url });
   }, true);
 
   // Videos handed back to the site when another took over, each with how it was swapped.
@@ -339,6 +342,7 @@
       return;
     }
     // Back to the site's player for good, in this frame: none of them swaps in again.
+    following = null;
     for (const video of handedBack.keys()) video.removeEventListener('play', swapAgain);
     handedBack.clear();
     if (!silent) {
@@ -477,6 +481,7 @@
 
   async function findAndSwapOnce({ url, kind, title, fillOnPlay, unfillOnEnd, onPress, onLoad }, look) {
     const options = { fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true };
+    newerFiles.delete(url);
     lostToSite();
     // Only at the same address: a site that took its player away to show another page hasn't
     // moved on to the next episode. Or at the same path, for a new video in the very same player.
@@ -499,6 +504,8 @@
         await new Promise((resolve) => { setTimeout(resolve, FIND_INTERVAL_MS); });
         continue;
       }
+      // The video here plays a newer file than the one looked for, which the site has left.
+      if (video && video.currentSrc !== url && newerFiles.has(video.currentSrc)) return { ok: false };
       if (video) {
         // Only with "Use Sniff Player when you press play" on. Pressed play: swapped. Started by
         // itself: only when the page has this one video and "Play when the page loads" is on.
@@ -513,7 +520,6 @@
         }
         if (followed) options.refill = following.filled;
         else if (!pressed) options.loaded = true;
-        following = null;
         // Another video on the page started, the next episode say: it takes over from the last.
         if (current) restore(null, true, true);
         swap(video, url, kind, title, options);
@@ -550,9 +556,14 @@
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message?.sniff || message.buttons) return false;
     if (message.type === 'embed') {
-      if (message.kind === 'file') filesPlayed.set(message.url, message);
+      if (message.kind === 'file') filesFound.add(message.url);
       findAndSwap(message).then(sendResponse, (error) => sendResponse({ ok: false, error: String(error) }));
       return true;
+    }
+    if (message.type === 'newerFile') {
+      filesFound.add(message.url);
+      newerFiles.add(message.url);
+      return false;
     }
     if (message.type === 'release') {
       // A video in another frame of this tab takes over.

@@ -79,12 +79,13 @@ async function record(tabId, found, frameId = null) {
 // before, the last episode say. That one isn't new to the list, but plays in Sniff Player too. Its
 // request can come before the frame tells of the new video, so the latest is kept for a moment.
 const AGAIN_MS = 3000;
-const rebuilt = new Map(); // By tab: the frame, and until when.
+const rebuilt = new Map(); // By tab: the frame, until when, and what Sniff Player had played.
 const lastAgain = new Map(); // By tab and frame: what was loaded again, by URL.
 
 function loadedAgain(tabId, frameId, found) {
   const last = rebuilt.get(tabId);
-  if (last && last.frameId === frameId && last.until > Date.now()) {
+  // What Sniff Player itself was loading doesn't count.
+  if (last && last.frameId === frameId && last.until > Date.now() && last.url !== found.url) {
     rebuilt.delete(tabId);
     maybeEmbed(tabId, frameId, found);
     return;
@@ -98,11 +99,10 @@ function loadedAgain(tabId, frameId, found) {
 
 function playerRebuilt(tabId, frameId, url, ms) {
   const latest = [...(lastAgain.get(pressKey(tabId, frameId))?.values() || [])]
-    // What Sniff Player itself was loading doesn't count.
     .filter((again) => again.found.url !== url && again.at >= Date.now() - AGAIN_MS)
     .sort((a, b) => b.at - a.at)[0];
   if (latest) maybeEmbed(tabId, frameId, latest.found);
-  else rebuilt.set(tabId, { frameId, until: Date.now() + ms });
+  else rebuilt.set(tabId, { frameId, until: Date.now() + ms, url });
 }
 
 function forgetRebuilt(tabId) {
@@ -297,10 +297,19 @@ async function pressedInFrame(tabId, frameId) {
   return result?.result === true;
 }
 
+// A file found while its tab's swap was still looking for an earlier video, in the frame looking:
+// its turn comes next, if that swap finds nothing.
+const lookingIn = new Map(); // By tab: the frame.
+const newerFile = new Map(); // By tab: the latest one.
+
 async function maybeEmbed(tabId, frameId, found, pressed = false) {
   // A press arriving while another swap holds the tab keeps its video waiting for the next one.
   const busy = () => {
     if (pressed) waitingForPress.set(pressKey(tabId, frameId), found);
+    else if (found.kind === 'file' && lookingIn.get(tabId) === frameId) {
+      newerFile.set(tabId, found);
+      chrome.tabs.sendMessage(tabId, { sniff: true, type: 'newerFile', url: found.url }, { frameId }).catch(() => {});
+    }
   };
   if (claimed.has(tabId)) return busy();
   const { onPress, onLoad } = await swapSettings();
@@ -308,6 +317,7 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
   if (claimed.has(tabId)) return busy();
   // Taken before anything else waits, so that the playlists of one video make one swap.
   claimed.add(tabId);
+  let next = null;
   try {
     const state = await swapState(tabId);
     if (state.declined.includes(frameId)) return;
@@ -325,11 +335,15 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
       files: ['vendor/hls.min.js', 'ui.js', 'embed.js'],
     });
     const { fillOnPlay, unfillOnEnd } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd']);
+    lookingIn.set(tabId, frameId);
     const result = await chrome.tabs.sendMessage(tabId, {
       sniff: true, type: 'embed', url: found.url, kind: found.kind, title: tab.title,
       fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, onPress, onLoad,
     }, { frameId });
-    if (!result?.ok) return;
+    if (!result?.ok) {
+      next = newerFile.get(tabId);
+      return;
+    }
     // One swap per tab: a video started in another frame takes over from the last one.
     if (state.frameId !== null && state.frameId !== frameId) {
       await chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release' }, { frameId: state.frameId }).catch(() => {});
@@ -339,6 +353,9 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
     // The frame is gone, or the browser doesn't let extensions run on it.
   } finally {
     claimed.delete(tabId);
+    lookingIn.delete(tabId);
+    newerFile.delete(tabId);
+    if (next && next.url !== found.url) maybeEmbed(tabId, frameId, next);
   }
 }
 
@@ -427,7 +444,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     });
     return false;
   }
-  if (message.type === 'rebuilt') {
+  if (message.type === 'fileAgain') {
+    // Found in this frame before, and now in a player the site put a new video in.
+    maybeEmbed(tabId, sender.frameId, { url: message.url, kind: 'file' });
+  } else if (message.type === 'rebuilt') {
     playerRebuilt(tabId, sender.frameId, message.url, message.ms);
   } else if (message.type === 'gone') {
     // The site took its player away for good, without the person choosing the site's player.
