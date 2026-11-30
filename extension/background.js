@@ -335,10 +335,10 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
       target: { tabId, frameIds: [frameId] },
       files: ['vendor/hls.min.js', 'ui.js', 'embed.js'],
     });
-    const { fillOnPlay, unfillOnEnd } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd']);
+    const { fillOnPlay, unfillOnEnd, skipAds } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd', 'skipAds']);
     const result = await chrome.tabs.sendMessage(tabId, {
       sniff: true, type: 'embed', url: found.url, kind: found.kind, title: tab.title,
-      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, onPress, onLoad,
+      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds !== false, onPress, onLoad,
     }, { frameId });
     if (!result?.ok) {
       next = newerFile.get(tabId);
@@ -385,10 +385,10 @@ async function swapHere(tabId, sender, src) {
       target: { tabId, frameIds: [sender.frameId] },
       files: ['vendor/hls.min.js', 'ui.js', 'embed.js'],
     });
-    const { fillOnPlay, unfillOnEnd } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd']);
+    const { fillOnPlay, unfillOnEnd, skipAds } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd', 'skipAds']);
     return {
       ok: true, url: found.url, kind: found.kind, title: tab.title,
-      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true,
+      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds !== false,
     };
   } catch {
     return { ok: false, reason: 'blocked' };

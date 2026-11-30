@@ -164,6 +164,12 @@
   "unfillOnEnd": {
     "message": "播完自動退出網頁全螢幕"
   },
+  "skipAds": {
+    "message": "跳過影片裡插入的廣告"
+  },
+  "skipAdsHint": {
+    "message": "用 Sniff Player 播放串流，而且能明確認出廣告片段時。"
+  },
   "videoButtons": {
     "message": "影片上的按鈕"
   },

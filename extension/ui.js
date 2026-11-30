@@ -518,5 +518,117 @@ globalThis.SniffPlayerUI = (() => {
     });
   }
 
-  return { create, AUTO, networkMessage, hlsErrorMessage, offerQualities };
+  // Ads a video host puts into a stream. Only what can't be mistaken for the video: in a complete
+  // playlist, a short run between two discontinuities, all of it from another folder than the
+  // video, with the video's own segment numbers going straight on after it.
+
+  const MAX_AD_SECONDS = 120;
+  const MIN_MAIN_SHARE = 0.8;
+
+  function numbered(url) {
+    const match = /^(.*?)(\d+)(\.[a-z0-9]+)$/i.exec(url.pathname.split('/').pop());
+    return match && { name: match[1], number: Number(match[2]), type: match[3] };
+  }
+
+  /** { text, cuts }: the playlist without its ads, and each cut's place in what's left and length. */
+  function withoutAds(text, baseUrl) {
+    const asIs = { text, cuts: [] };
+    if (!/^#EXT-X-ENDLIST/m.test(text) || !/^#EXT-X-DISCONTINUITY\s*$/m.test(text) || /^#EXT-X-BYTERANGE/m.test(text)) return asIs;
+    // Without its own IV, an encrypted segment is read by its place in the list, which a cut moves.
+    if (/^#EXT-X-KEY:(?!.*METHOD=NONE)(?!.*\bIV=)/m.test(text)) return asIs;
+
+    const blocks = [{ lines: [], segments: [], seconds: 0 }];
+    const byFolder = new Map();
+    let seconds = 0;
+    let total = 0;
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (line === '#EXT-X-DISCONTINUITY') {
+        blocks.push({ lines: [], segments: [], seconds: 0 });
+        continue;
+      }
+      const block = blocks.at(-1);
+      block.lines.push(raw);
+      if (line.startsWith('#EXTINF:')) {
+        seconds = parseFloat(line.slice(8)) || 0;
+      } else if (line && !line.startsWith('#')) {
+        let url;
+        try {
+          url = new URL(line, baseUrl);
+        } catch {
+          return asIs;
+        }
+        const folder = url.origin + url.pathname.slice(0, url.pathname.lastIndexOf('/') + 1);
+        block.segments.push({ url, folder });
+        block.seconds += seconds;
+        total += seconds;
+        byFolder.set(folder, (byFolder.get(folder) || 0) + seconds);
+        seconds = 0;
+      }
+    }
+    const [main, mainSeconds] = [...byFolder].reduce((best, each) => (!best || each[1] > best[1] ? each : best), null) || [];
+    if (!main || mainSeconds < total * MIN_MAIN_SHARE) return asIs;
+
+    const all = (block, test) => block.segments.length > 0 && block.segments.every(({ folder }) => test(folder));
+    const has = (list, tag) => list.some(({ lines }) => lines.some((line) => line.trim().startsWith(tag)));
+    const kept = [];
+    const cuts = [];
+    let at = 0;
+    for (let i = 0; i < blocks.length; i += 1) {
+      let end = i;
+      while (end < blocks.length && all(blocks[end], (folder) => folder !== main)) end += 1;
+      const ads = blocks.slice(i, end);
+      const before = blocks[i - 1]?.segments.at(-1);
+      const after = blocks[end]?.segments[0];
+      const last = before?.folder === main && numbered(before.url);
+      const next = after?.folder === main && numbered(after.url);
+      const length = ads.reduce((sum, block) => sum + block.seconds, 0);
+      if (ads.length && last && next && last.name === next.name && last.type === next.type
+        && next.number === last.number + 1 && length <= MAX_AD_SECONDS
+        // A key or header the ad sets would otherwise still apply to the video after it.
+        && ['#EXT-X-KEY', '#EXT-X-MAP'].every((tag) => !has(ads, tag) || has([blocks[end]], tag))) {
+        cuts.push({ at, length });
+        i = end;
+      }
+      kept.push(blocks[i]);
+      at += blocks[i].seconds;
+    }
+    if (!cuts.length) return asIs;
+    return { text: kept.map(({ lines }) => lines.join('\n')).join('\n#EXT-X-DISCONTINUITY\n'), cuts };
+  }
+
+  /** The playlist loader for hls.js that leaves ads out. onCuts(cuts) hears of each playlist. */
+  function adFreeLoader(onCuts) {
+    return class extends Hls.DefaultConfig.loader {
+      load(context, config, callbacks) {
+        const onSuccess = (response, stats, loaded, details) => {
+          if (typeof response.data === 'string' && response.data.includes('#EXTINF:')) {
+            const { text, cuts } = withoutAds(response.data, response.url || loaded.url);
+            response.data = text;
+            onCuts?.(cuts);
+          }
+          callbacks.onSuccess(response, stats, loaded, details);
+        };
+        super.load(context, config, { ...callbacks, onSuccess });
+      }
+    };
+  }
+
+  // Between the time in a stream with its ads and in the one without them.
+  function withoutAdsTime(time, cuts) {
+    let removed = 0;
+    for (const { at, length } of cuts) {
+      if (time <= at + removed) break;
+      removed += Math.min(length, time - at - removed);
+    }
+    return time - removed;
+  }
+
+  function withAdsTime(time, cuts) {
+    return cuts.reduce((sum, { at, length }) => (time >= at ? sum + length : sum), time);
+  }
+
+  return {
+    create, AUTO, networkMessage, hlsErrorMessage, offerQualities, withoutAds, adFreeLoader, withoutAdsTime, withAdsTime,
+  };
 })();

@@ -164,8 +164,20 @@
       return;
     }
     // In a page, the player can't start a worker from the extension, so hls.js runs here.
-    const hls = new Hls({ enableWorker: false, startPosition: startAt || -1 });
+    const hls = new Hls({
+      enableWorker: false,
+      startPosition: startAt || -1,
+      ...(state.options.skipAds && { pLoader: SniffPlayerUI.adFreeLoader((cuts) => { state.cuts = cuts; }) }),
+    });
     state.hls = hls;
+    // The site's player may play the ads: its times then count them. One that skips them counts as
+    // Sniff Player does, which its length shows.
+    if (startAt) {
+      video.addEventListener('loadedmetadata', () => {
+        const start = fromSiteTime(state, startAt);
+        if (start !== startAt) video.currentTime = start;
+      }, { once: true });
+    }
     let recoveries = 0;
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       SniffPlayerUI.offerQualities(ui, hls);
@@ -184,6 +196,20 @@
     });
     hls.loadSource(url);
     hls.attachMedia(video);
+  }
+
+  function siteHasAds({ cuts, siteDuration, ui }) {
+    if (!cuts.length || !Number.isFinite(ui.video.duration)) return false;
+    const removed = cuts.reduce((sum, { length }) => sum + length, 0);
+    return Math.abs(siteDuration - ui.video.duration - removed) < Math.abs(siteDuration - ui.video.duration);
+  }
+
+  function fromSiteTime(state, time) {
+    return siteHasAds(state) ? SniffPlayerUI.withoutAdsTime(time, state.cuts) : time;
+  }
+
+  function toSiteTime(state, time) {
+    return siteHasAds(state) ? SniffPlayerUI.withAdsTime(time, state.cuts) : time;
   }
 
   // Swapping
@@ -221,7 +247,10 @@
 
     // With one video the page's title names it. With several, its post's heading tells them apart.
     const heading = allVideos().filter(bigEnough).length > 1 ? headingOf(player) : '';
-    const state = { video, player, host, url, kind, startAt, pageTitle, options, href: location.href, ui: null, hls: null };
+    const state = {
+      video, player, host, url, kind, startAt, pageTitle, options, href: location.href, ui: null, hls: null,
+      siteDuration: video.duration, cuts: [],
+    };
     state.ui = SniffPlayerUI.create({
       root,
       t,
@@ -325,7 +354,8 @@
     current = null;
     clearInterval(state.watchdog);
     if (filled === state.host) unfillHere();
-    const reached = state.ui.video.currentTime;
+    const reached = toSiteTime(state, state.ui.video.currentTime);
+    const back = Number.isFinite(time) ? toSiteTime(state, time) : time;
     state.hls?.destroy();
     state.ui.video.pause();
     state.ui.video.removeAttribute('src');
@@ -346,7 +376,7 @@
     for (const video of handedBack.keys()) video.removeEventListener('play', swapAgain);
     handedBack.clear();
     if (!silent) {
-      if (Number.isFinite(time) && time > 0) state.video.currentTime = time;
+      if (Number.isFinite(back) && back > 0) state.video.currentTime = back;
       state.video.play().catch(() => {});
     }
     tellWorker({ type: 'restored' });
@@ -479,8 +509,8 @@
     return result;
   }
 
-  async function findAndSwapOnce({ url, kind, title, fillOnPlay, unfillOnEnd, onPress, onLoad }, look) {
-    const options = { fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true };
+  async function findAndSwapOnce({ url, kind, title, fillOnPlay, unfillOnEnd, skipAds, onPress, onLoad }, look) {
+    const options = { fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds === true };
     newerFiles.delete(url);
     lostToSite();
     // Only at the same address: a site that took its player away to show another page hasn't
@@ -553,10 +583,12 @@
     },
   } : null);
 
-  globalThis.__sniffPlayerSwapVideo = (video, { url, kind, title, fillOnPlay, unfillOnEnd }) => {
+  globalThis.__sniffPlayerSwapVideo = (video, { url, kind, title, fillOnPlay, unfillOnEnd, skipAds }) => {
     if (!video.isConnected || current?.video === video) return false;
     if (current) restore(null, true, true);
-    swap(video, url, kind, title, { fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, pressed: true });
+    swap(video, url, kind, title, {
+      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds === true, pressed: true,
+    });
     tellWorker({ type: 'pressedSwap' });
     return true;
   };

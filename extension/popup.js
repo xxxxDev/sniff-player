@@ -83,10 +83,10 @@ document.getElementById('manual').addEventListener('submit', (event) => {
   play({ url: document.getElementById('manual-url').value.trim() });
 });
 
-// Each setting on its own. A press of play swaps unless the person turns it off; the rest are off
-// unless turned on. Either swap runs a script in a page only once a video is found there.
-const settings = { swapOnPress: 'swap-on-press', playInPage: 'play-in-page', fillOnPlay: 'fill-on-play', unfillOnEnd: 'unfill-on-end' };
-const onUnlessOff = new Set(['swapOnPress']);
+// Each setting on its own. A press of play swaps, and ads are skipped, unless the person turns that
+// off; the rest are off unless turned on. Either swap runs a script in a page only once a video is found there.
+const settings = { swapOnPress: 'swap-on-press', playInPage: 'play-in-page', fillOnPlay: 'fill-on-play', unfillOnEnd: 'unfill-on-end', skipAds: 'skip-ads' };
+const onUnlessOff = new Set(['swapOnPress', 'skipAds']);
 const stored = await chrome.storage.local.get(Object.keys(settings));
 for (const [name, id] of Object.entries(settings)) {
   const input = document.getElementById(id);

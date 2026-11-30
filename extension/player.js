@@ -22,6 +22,7 @@ const ui = SniffPlayerUI.create({
   isTab: true,
 });
 const { video, showError } = ui;
+const skipAds = (await chrome.storage.local.get('skipAds')).skipAds !== false;
 
 const MAX_REFERER_HOSTS = 10;
 const refererHosts = new Set();
@@ -41,7 +42,9 @@ function hostToRetry(data) {
 }
 
 function startHls(startPosition = -1) {
-  const hls = new Hls({ workerPath: 'vendor/hls.worker.js', startPosition });
+  const hls = new Hls({
+    workerPath: 'vendor/hls.worker.js', startPosition, ...(skipAds && { pLoader: SniffPlayerUI.adFreeLoader() }),
+  });
   let mediaRecoveries = 0;
   let restarting = false;
   hls.on(Hls.Events.MANIFEST_PARSED, () => {

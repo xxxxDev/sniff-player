@@ -164,6 +164,12 @@
   "unfillOnEnd": {
     "message": "Leave the filled page when the video ends"
   },
+  "skipAds": {
+    "message": "Skip ads inserted in a stream"
+  },
+  "skipAdsHint": {
+    "message": "In Sniff Player, when the stream shows clearly which parts they are."
+  },
   "videoButtons": {
     "message": "Buttons on videos"
   },
