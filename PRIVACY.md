@@ -23,9 +23,10 @@ The list of detected videos is kept in the browser's session storage. It isn't w
 The extension has no server and no analytics. It sends nothing to V-AX or to anyone else. It only talks to the sites the videos come from:
 
 - It reads each detected playlist once, without cookies, to learn its qualities and length.
-- When you press Play, the player requests the video from its own host, with your cookies for that host only. With Skip ads inserted in a stream on, it may also request the start of some of the stream's segments ahead of time.
+- When you press Play, the player requests the video from its own host, with your cookies for that host only.
 - If a host refuses a request, the player sends that host the origin of the page where the video was found, once.
 - When Sniff Player plays in a page, the player there requests the video as part of that page, with the same cookies and origin the site's own player would send.
+- With Skip ads inserted in a stream on, either player may also request the start of some of the stream's segments ahead of time.
 
 ## What we don't do
 
@@ -60,9 +61,10 @@ If this policy changes, the new version will be published at this address with a
 擴充工具沒有伺服器，也沒有使用分析，不會傳任何資料給 V-AX 或其他人。它只會和影片所在的網站連線：
 
 - 每份偵測到的播放清單會不帶 Cookie 再讀一次，以取得畫質與片長。
-- 按下播放時，播放器向影片所在主機請求影片，只帶該主機的 Cookie。開啟「跳過影片裡插入的廣告」時，也可能提早請求串流中部分片段的開頭。
+- 按下播放時，播放器向影片所在主機請求影片，只帶該主機的 Cookie。
 - 如果主機拒絕請求，播放器會把發現影片的網頁來源送給該主機一次。
 - Sniff Player 在網頁中播放時，網頁裡的播放器會以那個網頁的身分請求影片，帶的 Cookie 和來源跟網站自己的播放器相同。
+- 開啟「跳過影片裡插入的廣告」時，這兩種播放器都可能提早請求串流中部分片段的開頭。
 
 ### 我們不做的事
 
