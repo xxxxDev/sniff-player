@@ -693,19 +693,27 @@
   document.addEventListener('dblclick', (event) => { if (event.isTrusted) lastDoubleClick = Date.now(); }, true);
   // "Don't let pages start videos": a video that starts without a press is paused, until the person
   // presses something and it starts then. A press also counts for a video that begins to load soon
-  // after it, a slow next episode say. Once the person started one, its player may go on by itself.
+  // after it, a slow next episode say. Once the person started one, its player may go on by itself,
+  // until it has played a video to its end: the next one waits for a press. A clip under a minute, an
+  // ad before the video say, doesn't end that.
   const LOAD_AFTER_PRESS_MS = 30000;
   const MAX_HOLDS = 50; // A site that answers every pause by playing again gets its way in the end.
   const loadStarted = new WeakMap();
   const holds = new WeakMap();
   const mayGoOn = new WeakSet();
   const startedPlayers = new WeakSet();
+  const ACTIVATION_MS = 5000; // How long Chrome counts a press, at most.
   let lastPress = -Infinity;
+  let endedAt = -Infinity;
   document.addEventListener('loadstart', (event) => {
     if (event.isTrusted) loadStarted.set(event.target, Date.now());
   }, true);
   function mayStart(video) {
-    if (navigator.userActivation?.isActive || mayGoOn.has(video) || startedPlayers.has(playerOf(video))) return true;
+    if (mayGoOn.has(video) || startedPlayers.has(playerOf(video))) return true;
+    // A press before the last video's end was for that one.
+    const beforeEnd = lastPress <= endedAt;
+    if (navigator.userActivation?.isActive && !(beforeEnd && Date.now() - endedAt < ACTIVATION_MS)) return true;
+    if (beforeEnd) return false;
     const loaded = loadStarted.get(video) ?? -Infinity;
     return loaded >= lastPress && loaded - lastPress < LOAD_AFTER_PRESS_MS && Date.now() - lastPress < LOAD_AFTER_PRESS_MS;
   }
@@ -714,6 +722,7 @@
     if (video.srcObject instanceof MediaStream) return;
     if (mayStart(video)) {
       mayGoOn.add(video);
+      holds.delete(video);
       if (isLargeEnough(video)) startedPlayers.add(playerOf(video));
       return;
     }
@@ -724,6 +733,14 @@
   }
   document.addEventListener('play', (event) => {
     if (event.isTrusted && onPlay?.noAutoplay && event.target instanceof HTMLVideoElement) holdBack(event.target);
+  }, true);
+  document.addEventListener('ended', (event) => {
+    const video = event.target;
+    if (!event.isTrusted || !onPlay?.noAutoplay || !(video instanceof HTMLVideoElement)) return;
+    if (!(video.duration >= LOAD_MIN_SECONDS)) return;
+    endedAt = Date.now();
+    mayGoOn.delete(video);
+    for (let node = video; node; node = parentOf(node)) startedPlayers.delete(node);
   }, true);
   // A press that started a video tells the worker, which may have a video found here waiting for
   // one. A frame fills the page around it only after a press on that player itself, not a click
@@ -782,7 +799,7 @@
     window.addEventListener(type, (event) => {
       if (!event.isTrusted) return;
       pressedHere = true;
-      lastPress = Date.now();
+      if (!event.repeat) lastPress = Date.now(); // Not a key held down past a video's end.
       if (type === 'pointerdown') lastPointer = { time: Date.now(), target: event.composedPath()[0] || event.target };
     }, true);
   }
