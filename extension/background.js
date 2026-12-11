@@ -286,6 +286,12 @@ async function swapState(tabId) {
 // loads" is on. Lost if the worker stops, as is a press that comes later then.
 const waitingForPress = new Map();
 const pressKey = (tabId, frameId) => `${tabId}:${frameId}`;
+const waitForPress = (tabId, frameId, found) => waitingForPress.set(pressKey(tabId, frameId), { ...found, since: Date.now() });
+// By tab and frame: when a single-page site last changed its address, to the next episode say.
+const routeChanged = new Map();
+// After such a change, how long a press waits for the video it may have started before it takes
+// one found earlier.
+const ROUTE_WAIT_MS = 2000;
 
 // Asked of the buttons' script in that frame, in the extension's isolated world: whether a real
 // press started a video there just now. A frame it leaves out answers by the press alone.
@@ -305,7 +311,7 @@ const newerFile = new Map(); // By tab: the latest one.
 async function maybeEmbed(tabId, frameId, found, pressed = false) {
   // A press arriving while another swap holds the tab keeps its video waiting for the next one.
   const busy = () => {
-    if (pressed) waitingForPress.set(pressKey(tabId, frameId), found);
+    if (pressed) waitForPress(tabId, frameId, found);
     else if (found.kind === 'file' && lookingIn.get(tabId) === frameId) {
       newerFile.set(tabId, found);
       chrome.tabs.sendMessage(tabId, { sniff: true, type: 'newerFile', url: found.url }, { frameId }).catch(() => {});
@@ -327,7 +333,7 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
     // The frame playing Sniff Player already has the script, and decides there whether a video
     // found after its site rebuilt the player, the next episode say, follows on without a press.
     if (!onLoad && state.frameId !== frameId && !(await pressedInFrame(tabId, frameId))) {
-      waitingForPress.set(pressKey(tabId, frameId), found);
+      waitForPress(tabId, frameId, found);
       return;
     }
     waitingForPress.delete(pressKey(tabId, frameId));
@@ -419,12 +425,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === 'pressedPlay') {
     // The person pressed play in this frame: a video found there before the press swaps now.
+    // One found before the site last changed its address may belong to the page left: the press
+    // first gives the video it started a moment to be found, which then plays instead. If none is,
+    // the earlier one plays, as on a site that only tidied its address.
     const key = pressKey(tabId, sender.frameId);
     const found = waitingForPress.get(key);
-    if (found) {
+    if (!found) return false;
+    const play = () => {
+      const latest = waitingForPress.get(key);
+      if (!latest) return;
       waitingForPress.delete(key);
-      maybeEmbed(tabId, sender.frameId, found, true);
-    }
+      maybeEmbed(tabId, sender.frameId, latest, true);
+    };
+    if ((routeChanged.get(key) ?? 0) > found.since) setTimeout(play, ROUTE_WAIT_MS);
+    else play();
     return false;
   }
   if (message.type === 'swapHere') {
@@ -499,9 +513,12 @@ chrome.webNavigation.onCommitted.addListener((details) => {
     } });
   });
   waitingForPress.delete(pressKey(details.tabId, details.frameId));
+  routeChanged.delete(pressKey(details.tabId, details.frameId));
   if (details.frameId !== 0) return;
   forgetRebuilt(details.tabId);
-  for (const key of waitingForPress.keys()) if (key.startsWith(`${details.tabId}:`)) waitingForPress.delete(key);
+  for (const map of [waitingForPress, routeChanged]) {
+    for (const key of map.keys()) if (key.startsWith(`${details.tabId}:`)) map.delete(key);
+  }
   const seen = seenByTab.get(details.tabId);
   seenByTab.delete(details.tabId);
   updateTab(details.tabId, (entries) => entries.filter((entry) => (
@@ -509,10 +526,16 @@ chrome.webNavigation.onCommitted.addListener((details) => {
   )));
 });
 
+chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
+  routeChanged.set(pressKey(details.tabId, details.frameId), Date.now());
+});
+
 chrome.tabs.onRemoved.addListener((tabId) => {
   chrome.storage.session.remove(swapKey(tabId));
   forgetRebuilt(tabId);
-  for (const key of waitingForPress.keys()) if (key.startsWith(`${tabId}:`)) waitingForPress.delete(key);
+  for (const map of [waitingForPress, routeChanged]) {
+    for (const key of map.keys()) if (key.startsWith(`${tabId}:`)) map.delete(key);
+  }
   pending.delete(tabId);
   seenByTab.delete(tabId);
   // Through the same queue, so a write in progress can't put the data back after the removal.
