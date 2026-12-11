@@ -323,6 +323,8 @@
   // Files found while this frame was still looking for an earlier video: the site has moved on.
   const newerFiles = new Set();
   document.addEventListener('loadedmetadata', (event) => {
+    // From memory the new video can load before the watchdog's next look: look now.
+    lostToSite();
     const url = event.target.currentSrc;
     if (following && filesFound.has(url)) tellWorker({ type: 'fileAgain', url });
   }, true);
