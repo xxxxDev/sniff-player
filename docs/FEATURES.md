@@ -10,7 +10,7 @@ A response counts as **HLS** when the server says so in its content type, or whe
 
 A response counts as a **video file** when a `<video>` element on the page loaded it, it's MP4, M4V, WebM, MOV or OGV, and it's at least 5 MB. A file of unknown size is kept. Whether it plays depends on the codecs your browser can decode. Files a site fetches from script are left out, because those are segments of a stream.
 
-When a page's service worker makes the request, Sniff Player matches it back to the tab by origin.
+A request made by a page's service worker isn't listed: it belongs to no tab, and which tab's page it served can't be told.
 
 ## The list
 
@@ -41,7 +41,7 @@ Move the pointer onto a video and three buttons show above its top right corner.
 
 - **Picture-in-picture.** Or press <kbd>F3</kbd>. When the site's player has its own picture-in-picture button, that one is pressed.
 - **Fill the page.** The video, with the site's own player and its controls, fills the browser window and the rest of the page steps aside. Press <kbd>F2</kbd> to do the same, and <kbd>F2</kbd> or <kbd>Esc</kbd> to go back. When the site's player has its own fill-the-page button, as ArtPlayer, DPlayer and xgplayer do, that one is pressed, and pressed again to go back.
-- **Sniff Player.** Plays that video right there in Sniff Player, as Play in the page does, from the same point. Start the video first: Sniff Player plays what the page has loaded.
+- **Sniff Player.** Plays that video right there in Sniff Player, as Play in the page does, from the same point. Start the video first: Sniff Player plays what the page has loaded. For a stream, it has to see that video's page read two of the stream's segments. When it can't tell which stream the video plays, say one a service worker reads, one kept in a single file, or one that has read a single segment so far, it says so and the site's player plays on. A stream kept in a single file can still be played from the list.
 
 In the popup, under **Buttons on videos**, untick the ones you don't want; with all three off, none show. <kbd>F2</kbd> and <kbd>F3</kbd> work either way.
 

@@ -72,6 +72,7 @@ In the player: <kbd>Space</kbd> or <kbd>K</kbd> plays and pauses, <kbd>←</kbd>
 - **Video files under 5 MB are left out.** They are usually ads or intros.
 - **Segments aren't listed.** An MP4 that a streaming site fetches piece by piece from script can't be played alone. DASH (mpd) isn't supported yet.
 - **Not available in Incognito windows.** This keeps private browsing apart from your normal sign-ins.
+- **Streams a page's service worker reads aren't listed.** Which tab they belong to can't be told. The Sniff Player button on such a video, or on a stream kept in a single file, leaves it to the site and says so; a single-file stream can still be played from the list.
 - **Playing in the page depends on the site.** A site that rebuilds its player can take the place back, and a page of several videos is matched by the one you start.
 
 ## Privacy and permissions

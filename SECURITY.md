@@ -4,7 +4,7 @@
 
 Sniff Player has no server and no analytics, and it sends nothing to its authors. Its permissions are broad because it has to see what any page loads, so here is what each one is for:
 
-- **Access to all sites, and `webRequest`.** To see the responses of your tabs and recognise videos. It reads the URL and the response headers, not the content of the pages you visit. This access also gives it each tab's URL and title: it uses the URL to match requests from a page's service worker, and the title to name the player tab.
+- **Access to all sites, and `webRequest`.** To see the responses of your tabs and recognise videos. It reads the URL and the response headers, not the content of the pages you visit. This access also gives it each tab's URL and title: it uses the URL to check that a page is a website before playing in it, and the title to name the player tab.
 - **`webNavigation`.** To empty a tab's list when the tab goes to a new page.
 - **`storage`.** To keep the list. It uses session storage only: the list isn't written to disk, and it's gone when you close the browser.
 - **`declarativeNetRequestWithHostAccess`.** To set request headers for the player tab, as described below.
