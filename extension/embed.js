@@ -64,6 +64,19 @@
   // After the site rebuilt its player under Sniff Player, or put a new video in it: until when, at
   // which address, in which player, and whether it filled the window.
   let following = null;
+  // The person went back to the site's player in this frame: nothing swaps in again by itself.
+  let declinedHere = false;
+  // Counted up by every swap and every return to the site's player: a swap decided before, waiting
+  // on the settings say, is out of date once anything has changed since.
+  let turns = 0;
+  // Counted up by every choice: the person going back to the site's player, pressing play on another
+  // video or choosing one with the Sniff Player button, or another frame taking over. A look for a
+  // video started before one is over.
+  let choices = 0;
+  // A stream's new playlist counts for a source change in the site's video this long before it, and
+  // up to this long after. A new video nothing takes over by then goes back to the site's player.
+  const MOVE_SLACK_MS = 1500;
+  const MOVE_WINDOW_MS = 15000;
 
   function tellWorker(message) {
     if (!alive()) return Promise.resolve();
@@ -215,12 +228,63 @@
 
   // Swapping
 
-  function keepPaused(event) {
-    event.target.pause();
+  // The site's video stays paused under Sniff Player. Which of its loads the site last asked to play
+  // is noted: a new load (emptied, before it begins) cancels a request to play the last one, as the
+  // browser itself does, and so does the site pausing it. Given back after moving on to a new video,
+  // that one plays if the site asked for it, and one only loaded in advance, or paused again, doesn't.
+  // The events of one go of the site's, play then pause then play say, come one after another, each
+  // after the site is done: nothing is decided on one of them. Once they have all come, the video
+  // tells what the site wants. Playing: it asks to play this load, and Sniff Player pauses it, its own
+  // pause, whose event is the next pause to come. Paused, after a pause that wasn't that one: the
+  // site took it back.
+  const siteAskedToPlay = (state) => state.askedLoad === state.loads;
+  // Play and pause events still to be settled: settled first, then read.
+  const settled = async () => { if (current?.settling) await new Promise((done) => { setTimeout(done, 0); }); };
+  function newLoad(event) {
+    if (current?.video === event.target) current.loads += 1;
+  }
+  function siteChanged(event) {
+    const state = current;
+    if (state?.video !== event.target) {
+      // Not Sniff Player's any longer: kept paused all the same, as before.
+      if (event.type === 'play' && !event.target.paused) event.target.pause();
+      return;
+    }
+    if (event.type === 'pause') {
+      if (state.ownPause) state.ownPause = false;
+      else state.sitePause = true;
+    }
+    if (!state.settling) state.settling = setTimeout(() => settle(state), 0);
+  }
+  function settle(state) {
+    state.settling = 0;
+    if (current !== state) return;
+    if (!state.video.paused) {
+      state.askedLoad = state.loads;
+      state.sitePause = false;
+      state.ownPause = true;
+      state.video.pause();
+      // A look for this new video that gave up while the site hadn't asked yet goes on now.
+      resumeLook(state, 'play');
+    } else if (state.sitePause) {
+      state.askedLoad = -1;
+      state.sitePause = false;
+    }
+  }
+  // The new video's length known: a look waiting on it goes on, to take it over or hand it back.
+  function lengthKnown(event) {
+    if (current?.video === event.target && Number.isFinite(event.target.duration)) resumeLook(current, 'length');
+  }
+  function resumeLook(state, what) {
+    const waiting = state.waitingToPlay;
+    if (!waiting || waiting.for !== what || waiting.load !== state.loads || waiting.choice !== choices) return;
+    state.waitingToPlay = null;
+    findAndSwap(waiting.message).then((result) => { if (result.ok) tellWorker({ type: 'swapped' }); });
   }
 
   function swap(video, url, kind, pageTitle, options = {}) {
     const { fillOnPlay = false, unfillOnEnd = false, pressed = false, loaded = false } = options;
+    turns += 1;
     following = null;
     video.removeEventListener('play', swapAgain);
     handedBack.delete(video);
@@ -229,8 +293,10 @@
     const parentBox = player.parentElement?.getBoundingClientRect();
     const startAt = Number.isFinite(video.duration) ? video.currentTime : 0;
     const muted = video.muted;
+    const wasPlaying = !video.paused;
     video.pause();
-    video.addEventListener('play', keepPaused);
+    video.addEventListener('play', siteChanged);
+    video.addEventListener('pause', siteChanged);
 
     const host = document.createElement('div');
     const id = randomId();
@@ -249,9 +315,54 @@
     // With one video the page's title names it. With several, its post's heading tells them apart.
     const heading = allVideos().filter(bigEnough).length > 1 ? headingOf(player) : '';
     const state = {
-      video, player, host, url, kind, startAt, pageTitle, options, href: location.href, ui: null, hls: null,
+      video, player, host, id, url, kind, startAt, pageTitle, options, href: location.href, ui: null, hls: null,
       siteDuration: video.duration, cuts: [],
+      // What the site's video itself was loading, apart from what Sniff Player plays, and when it
+      // last started to load something else: the site moving on to the next episode in the same
+      // video. A blank source, or the same one loaded again, isn't that.
+      source: video.currentSrc, movedAt: 0, loads: 0, askedLoad: -1, waitingToPlay: null,
+      ownPause: wasPlaying, sitePause: false, settling: 0,
+      // The Sniff Player button's choice this is, if it is one: a let-go for that choice only.
+      choice: Number.isInteger(options.choice) ? options.choice : null,
     };
+    // The site's new video goes back to the site, Sniff Player's stops: it plays if the site asked
+    // for it, and a video the site starts soon after, the episode after an ad, follows into Sniff
+    // Player as after a rebuilt player. One only loaded in advance is the site's, and Sniff Player
+    // waits for a press as on any other page.
+    state.handBack = () => {
+      if (current !== state || !video.isConnected || video.currentSrc === state.source) return;
+      const follow = {
+        until: Date.now() + FOLLOW_MS, href: location.href, player: state.player, filled: filled === state.host,
+      };
+      const wantsPlay = siteAskedToPlay(state);
+      restore(null, true, true, true);
+      if (!wantsPlay) {
+        tellWorker({ type: 'gone' });
+        return;
+      }
+      following = follow;
+      setTimeout(() => {
+        if (following !== follow) return;
+        following = null;
+        if (!current) tellWorker({ type: 'gone' });
+      }, FOLLOW_MS);
+      video.play().catch(() => {});
+    };
+    state.onSource = () => {
+      const now = video.currentSrc;
+      if (!now || now === state.source) return;
+      state.movedAt = Date.now();
+      state.waitingToPlay = null;
+      // A file found here before, the last episode say, may come from memory with no request.
+      if (filesFound.has(now)) tellWorker({ type: 'fileAgain', url: now });
+      // One that nothing takes over by then is the site's, however long, or not yet known: an ad
+      // the site waits to end, kept paused out of sight, would hold up the episode for good.
+      clearTimeout(state.moveTimer);
+      state.moveTimer = setTimeout(state.handBack, MOVE_WINDOW_MS);
+    };
+    video.addEventListener('emptied', newLoad);
+    video.addEventListener('durationchange', lengthKnown);
+    video.addEventListener('loadstart', state.onSource);
     state.ui = SniffPlayerUI.create({
       root,
       t,
@@ -329,16 +440,40 @@
     if (following && filesFound.has(url)) tellWorker({ type: 'fileAgain', url });
   }, true);
 
-  // Videos handed back to the site when another took over, each with how it was swapped.
+  // A video swapping in by itself, played again or pressed later, goes by the settings as they are
+  // now: none with "Use Sniff Player when you press play" turned off since, even one the person
+  // once chose with the Sniff Player button. Only a press of that button now swaps regardless.
+  // Null when it may not. pressed keeps a chosen video's short clip from going back to the site.
+  async function settingsNow(pressed) {
+    if (!alive() || declinedHere) return null;
+    try {
+      const stored = await chrome.storage.local.get(['swapOnPress', 'fillOnPlay', 'unfillOnEnd', 'skipAds']);
+      if (stored.swapOnPress === false) return null;
+      return {
+        fillOnPlay: stored.fillOnPlay === true, unfillOnEnd: stored.unfillOnEnd === true,
+        skipAds: stored.skipAds !== false, pressed,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Videos handed back to the site when another took over: what each played, and what it loaded.
   const handedBack = new Map();
-  function swapAgain(event) {
+  async function swapAgain(event) {
     const video = event.target;
     const last = handedBack.get(video);
     video.removeEventListener('play', swapAgain);
     handedBack.delete(video);
-    if (!last || !alive() || !video.isConnected || current?.video === video) return;
+    // A video the site has put another one in since is found as any other.
+    const still = () => alive() && video.isConnected && current?.video !== video && video.currentSrc === last.source;
+    if (!last || !still()) return;
+    const turn = turns;
+    const options = await settingsNow(last.byButton);
+    // While the settings were read, the site or the person may have moved on, or chosen another.
+    if (!options || !still() || declinedHere || turn !== turns) return;
     if (current) restore(null, true, true);
-    swap(video, last.url, last.kind, last.pageTitle, last.options);
+    swap(video, last.url, last.kind, last.pageTitle, options);
     tellWorker({ type: 'swapped' });
   }
 
@@ -350,11 +485,14 @@
   }
 
   // Back to the site's player. When another video takes over (handOver), the old one stays
-  // paused at the point reached, and the worker isn't told, since this frame isn't declining.
-  function restore(time, silent = false, handOver = false) {
+  // paused at the point reached, and the worker isn't told, since this frame isn't declining. When
+  // the site's own video has moved on to another (movedOn), that one takes over in it: the point
+  // reached was the last one's, and there's nothing to go back to.
+  function restore(time, silent = false, handOver = false, movedOn = false) {
     const state = current;
     if (!state) return;
     current = null;
+    turns += 1;
     clearInterval(state.watchdog);
     if (filled === state.host) unfillHere();
     const reached = toSiteTime(state, state.ui.video.currentTime);
@@ -362,24 +500,44 @@
     state.hls?.destroy();
     state.ui.video.pause();
     state.ui.video.removeAttribute('src');
+    // Without a source, loading again lets go of what it was loading: a request left open would hold
+    // up the next video's, on a server that takes a few at a time.
+    state.ui.video.load();
+    state.ui.destroy();
     state.host.remove();
     state.player.removeAttribute('data-sniff-hidden');
     state.player.removeEventListener('play', lostToSite, true);
-    state.video.removeEventListener('play', keepPaused);
+    state.video.removeEventListener('play', siteChanged);
+    state.video.removeEventListener('pause', siteChanged);
+    clearTimeout(state.settling);
+    state.video.removeEventListener('emptied', newLoad);
+    state.video.removeEventListener('durationchange', lengthKnown);
+    state.video.removeEventListener('loadstart', state.onSource);
+    clearTimeout(state.moveTimer);
+    state.waitingToPlay = null;
+    const rule = [...sheet.cssRules].findIndex((each) => each.selectorText === `[data-sniff-player="${state.id}"]`);
+    if (rule >= 0) sheet.deleteRule(rule);
+    // The site's video playing another video now: the point reached was the last one's.
+    const same = state.video.currentSrc === state.source;
     if (handOver) {
-      if (!state.video.isConnected) return;
+      if (!state.video.isConnected || movedOn || !same) return;
       if (Number.isFinite(reached) && reached > 0) state.video.currentTime = reached;
-      // Going back to it, the last episode say, swaps it in again.
-      handedBack.set(state.video, state);
+      // Going back to it, the last episode say, swaps it in again, while it still has that video.
+      handedBack.set(state.video, {
+        url: state.url, kind: state.kind, pageTitle: state.pageTitle, source: state.video.currentSrc,
+        byButton: state.options.pressed === true,
+      });
       state.video.addEventListener('play', swapAgain);
       return;
     }
     // Back to the site's player for good, in this frame: none of them swaps in again.
+    declinedHere = true;
+    choices += 1;
     following = null;
     for (const video of handedBack.keys()) video.removeEventListener('play', swapAgain);
     handedBack.clear();
     if (!silent) {
-      if (Number.isFinite(back) && back > 0) state.video.currentTime = back;
+      if (same && Number.isFinite(back) && back > 0) state.video.currentTime = back;
       state.video.play().catch(() => {});
     }
     tellWorker({ type: 'restored' });
@@ -491,13 +649,18 @@
     if (waitingForPress.has(video)) return;
     waitingForPress.add(video);
     const source = video.currentSrc;
-    const onPlay = () => {
+    const still = () => alive() && video.isConnected && video.currentSrc === source && current?.video !== video;
+    const onPlay = async () => {
       if (!navigator.userActivation?.isActive) return;
       video.removeEventListener('play', onPlay);
       waitingForPress.delete(video);
-      if (!alive() || !video.isConnected || video.currentSrc !== source || current?.video === video) return;
+      choices += 1;
+      if (!still()) return;
+      const turn = turns;
+      const options = await settingsNow(false);
+      if (!options || !still() || declinedHere || turn !== turns) return;
       if (current) restore(null, true, true);
-      swap(video, found.url, found.kind, found.title, found.options);
+      swap(video, found.url, found.kind, found.title, options);
       tellWorker({ type: 'swapped' });
     };
     video.addEventListener('play', onPlay);
@@ -512,10 +675,25 @@
     return result;
   }
 
-  async function findAndSwapOnce({ url, kind, title, fillOnPlay, unfillOnEnd, skipAds, onPress, onLoad }, look) {
+  // The site's own video, hidden under Sniff Player, now plays another video: the next episode in the
+  // same video element. A file names it. A stream plays through a blob, so its playlist must have
+  // been found once the element started to load something new, not one found before.
+  function movedOn(state, url, kind, time) {
+    const src = state.video.currentSrc;
+    if (!state.video.isConnected || !src || src === state.source || url === state.url) return false;
+    if (kind === 'file' || /^https?:/.test(src)) return src === url;
+    return state.movedAt > 0 && Date.now() - state.movedAt < MOVE_WINDOW_MS && Number(time) >= state.movedAt - MOVE_SLACK_MS;
+  }
+
+  async function findAndSwapOnce(message, look) {
+    const { url, kind, title, fillOnPlay, unfillOnEnd, skipAds, onPress, onLoad, time } = message;
     const options = { fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds === true };
     newerFiles.delete(url);
     lostToSite();
+    // A choice made while this looks, or going back to the site's player, ends the look.
+    const choice = choices;
+    const valid = () => alive() && !declinedHere && choices === choice;
+    const pause = () => new Promise((resolve) => { setTimeout(resolve, FIND_INTERVAL_MS); });
     // Only at the same address: a site that took its player away to show another page hasn't
     // moved on to the next episode. Or at the same path, for a new video in the very same player.
     const follows = (video) => {
@@ -529,13 +707,37 @@
     };
     let other = '';
     for (let tries = 0; tries < FIND_TRIES; tries += 1) {
+      if (!valid()) return { ok: false };
       // A rebuilt player's video may wait for a press to play: the largest one on the page.
-      const largest = largestVideo();
-      const video = findVideo(url) || (follows(largest) ? largest : null);
-      if (video && current && (video === current.video || url === current.url)) return { ok: false };
-      // Its length may not be known yet, or still be the clip's before it, so look again.
+      if (current && movedOn(current, url, kind, time)) {
+        await settled();
+        if (!valid()) return { ok: false };
+      }
+      const moving = !!current && movedOn(current, url, kind, time);
+      // The site moved on but hasn't asked to play this load, only loaded it in advance: not yet.
+      // Nothing holds the tab meanwhile: the look goes on once the site asks, until the new video
+      // goes back to the site.
+      if (moving && !siteAskedToPlay(current)) {
+        current.waitingToPlay = { message, load: current.loads, choice, for: 'play' };
+        return { ok: false };
+      }
+      const largest = moving ? null : largestVideo();
+      const video = moving ? current.video : findVideo(url) || (follows(largest) ? largest : null);
+      if (video && current && !moving && (video === current.video || url === current.url)) return { ok: false };
+      // The site asked to play a short new video, an ad say: it plays it now, rather than once the
+      // new video's time to be taken over has run out.
+      if (moving && Number.isFinite(video.duration) && video.duration < MIN_SWAP_SECONDS) {
+        current.handBack();
+        return { ok: false };
+      }
+      // Its length may not be known yet, or still be the clip's before it, so look again. The site's
+      // new video: the look goes on once its length is known, however late.
       if (video && !(video.duration >= MIN_SWAP_SECONDS)) {
-        await new Promise((resolve) => { setTimeout(resolve, FIND_INTERVAL_MS); });
+        if (moving) {
+          current.waitingToPlay = { message, load: current.loads, choice, for: 'length' };
+          return { ok: false };
+        }
+        await pause();
         continue;
       }
       // The video here plays a newer file than the one looked for, which the site has left.
@@ -544,25 +746,53 @@
       if (video && kind === 'file' && /^https?:/.test(video.currentSrc)
         && video.currentSrc !== url && video.currentSrc !== other) {
         other = video.currentSrc;
-        await new Promise((resolve) => { setTimeout(resolve, FIND_INTERVAL_MS); });
+        await pause();
         continue;
       }
       if (video) {
-        // Only with "Use Sniff Player when you press play" on. Pressed play: swapped. Started by
-        // itself: only when the page has this one video and "Play when the page loads" is on.
+        // Only with "Use Sniff Player when you press play" on, as it is now. Pressed play: swapped.
+        // Started by itself: only when the page has this one video and "Play when the page loads"
+        // is on.
         if (onPress !== true) return { ok: false };
+        const turn = turns;
+        // What the video plays, and for the site's own video the load: once the settings are read, a
+        // video that has moved on since plays something else, whatever was decided for it before.
+        const source = video.currentSrc;
+        const load = moving ? current.loads : -1;
+        const now = await settingsNow(false);
+        if (!valid()) return { ok: false };
+        if (video.currentSrc !== source || (moving && (current?.video !== video || current.loads !== load))) return { ok: false };
+        // The site took back its request to play meanwhile: as before the settings were read, the
+        // look waits for it to ask again. Events of that still to be settled are settled first.
+        if (moving) await settled();
+        if (!valid()) return { ok: false };
+        if (moving && (current?.video !== video || current.loads !== load)) return { ok: false };
+        if (moving && !siteAskedToPlay(current)) {
+          current.waitingToPlay = { message, load: current.loads, choice, for: 'play' };
+          return { ok: false };
+        }
+        // Turned off since: the site's new video is the site's, now rather than once its time is up.
+        if (!now) {
+          if (moving && current?.video === video) current.handBack();
+          return { ok: false };
+        }
+        // Something changed while the settings were read: look again at the page as it is now.
+        if (turn !== turns || !video.isConnected) continue;
+        Object.assign(options, { fillOnPlay: now.fillOnPlay, unfillOnEnd: now.unfillOnEnd, skipAds: now.skipAds });
         const pressed = pressedPlay(video);
-        const followed = !pressed && follows(video);
-        const allowed = pressed || followed
+        const followed = !pressed && !moving && follows(video);
+        const allowed = pressed || followed || moving
           || (onLoad === true && allVideos().filter((each) => each.isConnected && bigEnough(each)).length === 1);
         if (!allowed) {
           swapWhenPressed(video, { url, kind, title, options });
           return { ok: false };
         }
-        if (followed) options.refill = following.filled;
+        // The next episode in the same video goes on as the last one played, filling the page or not.
+        if (moving) options.refill = filled === current.host;
+        else if (followed) options.refill = following.filled;
         else if (!pressed) options.loaded = true;
         // Another video on the page started, the next episode say: it takes over from the last.
-        if (current) restore(null, true, true);
+        if (current) restore(null, true, true, moving);
         swap(video, url, kind, title, options);
         return { ok: true };
       }
@@ -586,13 +816,18 @@
     },
   } : null);
 
-  globalThis.__sniffPlayerSwapVideo = (video, { url, kind, title, fillOnPlay, unfillOnEnd, skipAds }) => {
+  globalThis.__sniffPlayerSwapVideo = (video, {
+    url, kind, title, fillOnPlay, unfillOnEnd, skipAds, choice,
+  }) => {
     if (!video.isConnected || current?.video === video) return false;
+    // The person chose Sniff Player here again.
+    declinedHere = false;
+    choices += 1;
     if (current) restore(null, true, true);
     swap(video, url, kind, title, {
-      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds === true, pressed: true,
+      fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds === true, pressed: true, choice,
     });
-    tellWorker({ type: 'pressedSwap' });
+    tellWorker({ type: 'pressedSwap', ...(Number.isInteger(choice) && { choice }) });
     return true;
   };
 
@@ -609,7 +844,17 @@
       return false;
     }
     if (message.type === 'release') {
-      // A video in another frame of this tab takes over.
+      // For one choice of the Sniff Player button's, told of late: only that choice's player lets go,
+      // not a newer one here, nor a look for one.
+      if (Number.isInteger(message.choice)) {
+        if (current?.choice === message.choice) restore(null, true, true);
+        return false;
+      }
+      // A video in another frame of this tab takes over, over any decided here before it, and
+      // over a look for one still going on here.
+      turns += 1;
+      choices += 1;
+      following = null;
       restore(null, true, true);
       return false;
     }

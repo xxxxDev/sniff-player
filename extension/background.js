@@ -1,6 +1,6 @@
 import {
-  MAX_URL_LENGTH, groupEntries, isHlsResponse, parsePlaylist, refererHeaders, trimToBudget,
-  videoFileInfo,
+  MAX_URL_LENGTH, groupVideos, isHlsResponse, listedVideos, masterOf, parsePlaylist, refererHeaders,
+  trimToBudget, videoFileInfo,
 } from './lib/media.js';
 
 const SELF_INITIATOR = `chrome-extension://${chrome.runtime.id}`;
@@ -16,63 +16,213 @@ const tabKey = (tabId) => `tab:${tabId}`;
 // The list lives in storage.session. The browser can stop this worker at any time, so memory can't
 // be trusted, and the list never reaches the disk, so its URLs don't outlive the browser.
 // Read-modify-write queues up per tab, or two URLs found at once would overwrite each other.
+// Resolves to the list as saved, or null when it wasn't.
 const tabLocks = new Map();
-function updateTab(tabId, change) {
+const writing = new Map(); // By tab: changes queued or under way.
+// Tabs closed since this worker started: a response handled after the close leaves nothing behind.
+// The browser doesn't use a tab's number again while it runs.
+const closedTabs = new Set();
+const MAX_CLOSED_TABS = 200;
+
+// A tab closed since this worker started is closed. One the browser can't find now may have closed
+// before it, among more than it remembers, or the look may have failed: not known, so nothing of it
+// is written, nor taken away.
+async function tabOpen(tabId) {
+  if (closedTabs.has(tabId)) return false;
+  return chrome.tabs.get(tabId).then(() => true, () => null);
+}
+
+// With page, a change for one page's video: made only while that page is still the one in its
+// frame, as the browser has it then. A response that comes after its page has left, one sent on
+// its way out say, adds nothing to the next page's list.
+function updateTab(tabId, change, page = null) {
+  writing.set(tabId, (writing.get(tabId) || 0) + 1);
   const run = async () => {
     const key = tabKey(tabId);
+    // A closed tab keeps nothing, nor gets a count.
+    const open = await tabOpen(tabId);
+    if (open === false) {
+      await chrome.storage.session.remove(key);
+      return [];
+    }
+    if (open === null) throw new Error('tab unknown');
     const stored = (await chrome.storage.session.get(key))[key] || [];
-    const entries = trimToBudget(change(stored));
+    if (page && !(await stillOn(tabId, page.frameId, page.documentId))) return stored;
+    const changed = await change(stored);
+    // Nothing to change: nothing written, and the list doesn't move.
+    if (changed === stored) return stored;
+    const entries = trimToBudget(changed);
     if (entries.length) await chrome.storage.session.set({ [key]: entries });
     else await chrome.storage.session.remove(key);
+    forgetDropped(tabId, stored, entries);
     await showCount(tabId, entries);
+    return entries;
   };
   const next = (tabLocks.get(tabId) || Promise.resolve()).then(run, run);
   tabLocks.set(tabId, next);
-  return next.catch((error) => console.warn('Sniff Player', error));
+  return next.catch((error) => {
+    // Its kind only: an error's message may name a URL.
+    console.warn('Sniff Player: the list could not be saved', error?.name || 'Error');
+    return null;
+  }).finally(() => {
+    if (writing.get(tabId) > 1) writing.set(tabId, writing.get(tabId) - 1);
+    else writing.delete(tabId);
+  });
 }
 
+// The count on the toolbar button. One the browser turned down is tried again a few times, a little
+// later each time, with the list as it is then: a page that loads nothing new would otherwise keep
+// a wrong count. Not for a tab that has closed.
+const BADGE_TRIES = 3;
+const badgeTries = new Map(); // By tab: tries left after a failure.
+async function setBadge(tabId, entries) {
+  const count = listedVideos(entries).length;
+  await chrome.action.setBadgeBackgroundColor({ color: '#161616', tabId });
+  await chrome.action.setBadgeText({ text: count ? String(count) : '', tabId });
+}
+
+// Counted up by every showing of a list: a retry that read an older one doesn't show it over it,
+// and one shown while a newer list was is followed by that list again.
+const badgeTurns = new Map();
+const shownLists = new Map(); // By tab: the list shown last.
 async function showCount(tabId, entries) {
-  const count = groupEntries(entries).length;
+  badgeTurns.set(tabId, (badgeTurns.get(tabId) || 0) + 1);
+  shownLists.set(tabId, entries);
   try {
-    await chrome.action.setBadgeBackgroundColor({ color: '#161616', tabId });
-    await chrome.action.setBadgeText({ text: count ? String(count) : '', tabId });
+    await setBadge(tabId, entries);
+    badgeTries.delete(tabId);
   } catch {
-    // The tab has already closed.
+    if (!badgeTries.has(tabId)) badgeTries.set(tabId, BADGE_TRIES);
+    showCountLater(tabId);
   }
 }
 
-// URLs already on a tab's list, and when each was last seen. A page polling a playlist, or looping
-// on one on purpose, then costs no storage work and doesn't reorder the list. The time matters
-// after a reload: the response can arrive before the navigation event that clears the old page.
-const seenByTab = new Map();
-const MAX_SEEN_PER_TAB = 500;
-
-async function record(tabId, found, frameId = null) {
-  const seen = seenByTab.get(tabId) || new Map();
-  seenByTab.set(tabId, seen);
-  if (seen.has(found.url)) {
-    seen.set(found.url, found.time);
-    if (frameId !== null) loadedAgain(tabId, frameId, found);
-    // The same video loaded again by another page in a frame: it's that page's now.
-    if (found.documentId) {
-      updateTab(tabId, (entries) => (
-        entries.some((entry) => entry.url === found.url && entry.documentId && entry.documentId !== found.documentId)
-          ? entries.map((entry) => (entry.url === found.url
-            ? { ...entry, frameId: found.frameId, documentId: found.documentId } : entry))
-          : entries
-      ));
-    }
+function showCountLater(tabId) {
+  const left = badgeTries.get(tabId) ?? 0;
+  if (left <= 0) {
+    badgeTries.delete(tabId);
+    console.warn('Sniff Player: the count could not be shown');
     return;
   }
-  if (seen.size < MAX_SEEN_PER_TAB) seen.set(found.url, found.time);
+  badgeTries.set(tabId, left - 1);
+  setTimeout(async () => {
+    if (!badgeTries.has(tabId)) return; // Shown since, with a newer list.
+    const open = await tabOpen(tabId);
+    if (open === false) {
+      badgeTries.delete(tabId);
+      return;
+    }
+    // Not known to be open: tried again, later, as after any failure.
+    if (open === null) {
+      showCountLater(tabId);
+      return;
+    }
+    const key = tabKey(tabId);
+    let turn = badgeTurns.get(tabId);
+    let entries;
+    try {
+      entries = (await chrome.storage.session.get(key))[key] || [];
+    } catch {
+      // Unread isn't empty: tried again, later.
+      showCountLater(tabId);
+      return;
+    }
+    if (badgeTurns.get(tabId) !== turn) return;
+    try {
+      await setBadge(tabId, entries);
+      // A newer list was shown while this one was being shown: that one again, over this one, until
+      // the one shown last is the newest. Each newer list makes one more write, so this ends.
+      while (badgeTurns.get(tabId) !== turn) {
+        turn = badgeTurns.get(tabId);
+        await setBadge(tabId, shownLists.get(tabId) || []);
+      }
+      badgeTries.delete(tabId);
+    } catch {
+      showCountLater(tabId);
+    }
+  }, 1000 * (BADGE_TRIES - left + 1));
+}
+
+// One row per video and page: two pages in a tab's frames may load the same URL, each its own, with
+// its own earlier addresses and its own reading of it. The list shows the URL once.
+const rowKey = (url, documentId) => `${documentId || ''} ${url}`;
+const isRow = (entry, url, documentId) => entry.url === url && (entry.documentId || '') === (documentId || '');
+// Each row added gets its own id: a reading of a playlist goes to the row it was started for, never
+// to one added again after it was dropped, even with the same URL in the same page.
+let rowCount = 0;
+const rowStart = Date.now().toString(36);
+const newRowId = () => `${rowStart}.${rowCount += 1}`;
+
+// Rows seen in a tab: when last, under which earlier addresses, and whether the list has it saved.
+// One saved with nothing new, while no change to the list is under way, costs no storage work, so a
+// page polling a playlist, or looping on one on purpose, doesn't reorder the list. Anything else goes
+// through the tab's queue, which decides against the list as it is then: one still being added,
+// dropped meanwhile or not saved is added again there. The time matters after a reload: the response
+// can arrive before the navigation event that clears the old page.
+const seenByTab = new Map();
+const MAX_SEEN_PER_TAB = 500;
+// A file's earlier addresses, redirected to it, kept for one page.
+const MAX_ALIASES = 8;
+
+// Rows the list's limits pushed off it are off it: seen again, they go back on. Only those that were
+// on it, so that one still waiting its turn to be added isn't forgotten.
+function forgetDropped(tabId, before, after) {
+  const ids = new Set(after.map((entry) => entry.id));
+  for (const entry of before) if (!ids.has(entry.id)) forgetParts(entry.id);
+  const seen = seenByTab.get(tabId);
+  if (!seen) return;
+  const kept = new Set(after.map((entry) => rowKey(entry.url, entry.documentId)));
+  for (const entry of before) {
+    const key = rowKey(entry.url, entry.documentId);
+    if (!kept.has(key)) seen.delete(key);
+  }
+}
+
+async function record(tabId, found, frameId = null) {
+  if (closedTabs.has(tabId)) return;
+  const seen = seenByTab.get(tabId) || new Map();
+  seenByTab.set(tabId, seen);
+  const key = rowKey(found.url, found.documentId);
+  const known = seen.get(key);
+  // Only a page known by its document gets a video put into it: one from a page's service worker, or
+  // without its document, can't be told from the next page in its frame. It is still listed.
+  const toPage = found.documentId && frameId !== null;
+  if (known?.saved && !writing.has(tabId) && (!found.from || known.from.includes(found.from))) {
+    known.time = found.time;
+    if (toPage) loadedAgain(tabId, frameId, found);
+    return;
+  }
+  const mark = { time: found.time, from: [], saved: false };
+  if (known || seen.size < MAX_SEEN_PER_TAB) seen.set(key, mark);
+  const { from, ...entry } = found;
+  if (from) entry.from = [from];
+  entry.id = newRowId();
   let added = false;
-  await updateTab(tabId, (entries) => {
-    if (entries.some((entry) => entry.url === found.url)) return entries;
-    added = true;
-    return [...entries, found].slice(-MAX_ENTRIES);
-  });
-  if (added && found.kind !== 'file') inspect(tabId, found);
-  if (added && frameId !== null) maybeEmbed(tabId, frameId, found);
+  let again = false;
+  const kept = await updateTab(tabId, (entries) => {
+    const at = entries.findIndex((each) => isRow(each, found.url, found.documentId));
+    if (at < 0) {
+      added = true;
+      return [...entries, entry].slice(-MAX_ENTRIES);
+    }
+    again = true;
+    const old = entries[at];
+    if (!from || old.from?.includes(from)) return entries;
+    const next = { ...old, from: [...(old.from || []), from].slice(-MAX_ALIASES) };
+    return entries.map((each, index) => (index === at ? next : each));
+  }, toPage ? { frameId, documentId: found.documentId } : null);
+  const saved = kept?.find((each) => isRow(each, found.url, found.documentId));
+  // Not on the list after all: the next time it's seen, it's tried again.
+  if (seen.get(key) === mark) {
+    if (saved) Object.assign(mark, { saved: true, from: saved.from || [] });
+    else seen.delete(key);
+  }
+  if (!saved) return;
+  // Read once in this worker's time: what a stream's playlist names is kept only in its memory.
+  if (found.kind !== 'file' && !inspected.has(saved.id)) inspect(tabId, { ...found, id: saved.id });
+  if (!toPage) return;
+  if (again) loadedAgain(tabId, frameId, found);
+  if (added) maybeEmbed(tabId, frameId, found);
 }
 
 // A site that put a new video in its player under Sniff Player may go back to one it has loaded
@@ -84,8 +234,9 @@ const lastAgain = new Map(); // By tab and frame: what was loaded again, by URL.
 
 function loadedAgain(tabId, frameId, found) {
   const last = rebuilt.get(tabId);
-  // What Sniff Player itself was loading doesn't count.
-  if (last && last.frameId === frameId && last.until > Date.now() && last.url !== found.url) {
+  // What Sniff Player itself was loading doesn't count, nor another page's.
+  if (last && last.frameId === frameId && last.documentId === found.documentId && last.until > Date.now()
+    && last.url !== found.url) {
     rebuilt.delete(tabId);
     maybeEmbed(tabId, frameId, found);
     return;
@@ -97,12 +248,14 @@ function loadedAgain(tabId, frameId, found) {
   for (const [url, again] of latest) if (again.at < Date.now() - AGAIN_MS) latest.delete(url);
 }
 
-function playerRebuilt(tabId, frameId, url, ms) {
+function playerRebuilt(tabId, frameId, documentId, url, ms) {
   const latest = [...(lastAgain.get(pressKey(tabId, frameId))?.values() || [])]
-    .filter((again) => again.found.url !== url && again.at >= Date.now() - AGAIN_MS)
+    .filter((again) => again.found.documentId === documentId && again.found.url !== url && again.at >= Date.now() - AGAIN_MS)
     .sort((a, b) => b.at - a.at)[0];
   if (latest) maybeEmbed(tabId, frameId, latest.found);
-  else rebuilt.set(tabId, { frameId, until: Date.now() + ms, url });
+  else rebuilt.set(tabId, {
+    frameId, documentId, until: Date.now() + ms, url,
+  });
 }
 
 function forgetRebuilt(tabId) {
@@ -110,19 +263,142 @@ function forgetRebuilt(tabId) {
   for (const key of lastAgain.keys()) if (key.startsWith(`${tabId}:`)) lastAgain.delete(key);
 }
 
-// A request from a page's service worker has no tab, so match it back by origin. With several
-// tabs on that origin, pick the one in view. With none, drop it rather than guess.
-async function tabForInitiator(initiator) {
-  if (!initiator || !/^https?:/.test(initiator)) return null;
-  const tabs = (await chrome.tabs.query({})).filter((tab) => {
-    try {
-      return new URL(tab.url).origin === initiator;
-    } catch {
-      return false;
-    }
-  });
-  return (tabs.find((tab) => tab.active) || tabs[0])?.id ?? null;
+// A request from a page's service worker has no tab, page or frame: which tab's page it served
+// can't be told, by origin or by which tabs are open, so it goes on no list. Only when it came, by
+// origin, is kept in memory: a Sniff Player button on a video of that origin can't tell then which
+// stream the video plays.
+const workerStreams = new Map();
+const MAX_WORKER_ORIGINS = 100;
+function workerStream(initiator, time) {
+  if (!initiator || !/^https?:/.test(initiator)) return;
+  workerStreams.delete(initiator);
+  workerStreams.set(initiator, time);
+  if (workerStreams.size > MAX_WORKER_ORIGINS) workerStreams.delete(workerStreams.keys().next().value);
 }
+
+// The Sniff Player button on a stream's video needs to know which stream it plays. A blob names
+// none, and when a playlist was asked for proves nothing: a page may read one it won't play. What
+// does is the page asking for the parts the playlist names. So each stream's playlist, once read,
+// gives the list of its parts, and the page's requests for them are noted, by page and time. All in
+// this worker's memory, never stored: what came before it started isn't known.
+const MAX_PART_ROWS = 300;
+// All the parts' URLs together, in characters: a page can't make this worker hold more.
+const MAX_PART_CHARS = 8 * 1024 * 1024;
+let partChars = 0;
+const MAX_HITS = 32;
+const RECENT_MS = 20000;
+const MAX_RECENT = 400;
+const inspected = new Set(); // Row ids read, or queued to be read, by this worker.
+const partsOf = new Map(); // By row id: the URLs of its parts.
+const initsOf = new Map(); // By row id: those of its parts that only start the stream.
+const rowsOfPart = new Map(); // By part URL: the row ids naming it.
+const partHits = new Map(); // By row id: { hits: [{ time, documentId, url }], lost }.
+const recentParts = new Map(); // By tab: { list: [{ url, time, documentId }], lost }.
+const bareUrl = (url) => url.split('#')[0];
+
+function noteHit(rowId, time, documentId, url) {
+  const record = partHits.get(rowId) || { hits: [], lost: 0 };
+  partHits.set(rowId, record);
+  record.hits.push({ time, documentId, url });
+  // More than are kept: when the oldest dropped came, before which this row's are no longer known.
+  if (record.hits.length > MAX_HITS) record.lost = Math.max(record.lost, record.hits.shift().time);
+}
+
+function forgetParts(rowId) {
+  const urls = partsOf.get(rowId);
+  partHits.delete(rowId);
+  initsOf.delete(rowId);
+  if (!urls) return;
+  partsOf.delete(rowId);
+  for (const url of urls) {
+    partChars -= url.length;
+    const rows = rowsOfPart.get(url);
+    rows?.delete(rowId);
+    if (rows && !rows.size) rowsOfPart.delete(url);
+  }
+}
+
+function learnParts(tabId, rowId, parts, inits = []) {
+  if (partsOf.has(rowId)) return;
+  const urls = [...new Set(parts.map(bareUrl))];
+  const size = urls.reduce((sum, url) => sum + url.length, 0);
+  // The oldest go first; a playlist naming more than all of it may hold is left unread.
+  if (size > MAX_PART_CHARS) return;
+  while (partsOf.size && (partsOf.size >= MAX_PART_ROWS || partChars + size > MAX_PART_CHARS)) {
+    forgetParts(partsOf.keys().next().value);
+  }
+  partChars += size;
+  partsOf.set(rowId, urls);
+  if (inits.length) initsOf.set(rowId, new Set(inits.map(bareUrl)));
+  for (const url of urls) {
+    if (!rowsOfPart.has(url)) rowsOfPart.set(url, new Set());
+    rowsOfPart.get(url).add(rowId);
+  }
+  // Parts asked for while the playlist was being read: the page needs no wait for that.
+  const recent = recentParts.get(tabId);
+  const record = partHits.get(rowId) || { hits: [], lost: 0 };
+  partHits.set(rowId, record);
+  record.lost = Math.max(record.lost, recent?.lost || 0);
+  const named = new Set(urls);
+  for (const each of recent?.list || []) if (named.has(each.url)) noteHit(rowId, each.time, each.documentId, each.url);
+}
+
+// Responses that may be a stream's parts: whatever isn't a page, script, style, image, font, data or
+// playlist.
+const NOT_PARTS = /^(text\/(html|css|javascript|plain)|application\/(json|javascript|x-javascript|xml|vnd\.apple\.mpegurl|x-mpegurl)|image\/|font\/|audio\/mpegurl)/i;
+function notePart(details, contentType) {
+  if (details.tabId < 0 || !['xmlhttprequest', 'media', 'other'].includes(details.type)) return;
+  if (details.statusCode !== 200 && details.statusCode !== 206) return;
+  if (NOT_PARTS.test((contentType || '').trim())) return;
+  noteAsked(details.tabId, details.url, details.timeStamp, details.documentId);
+}
+function noteAsked(tabId, address, time, documentId) {
+  const url = bareUrl(address);
+  const recent = recentParts.get(tabId) || { list: [], lost: 0 };
+  recentParts.set(tabId, recent);
+  recent.list.push({ url, time, documentId });
+  while (recent.list.length > MAX_RECENT || (recent.list.length && recent.list[0].time < time - RECENT_MS)) {
+    recent.lost = Math.max(recent.lost, recent.list.shift().time);
+  }
+  for (const rowId of rowsOfPart.get(url) || []) noteHit(rowId, time, documentId, url);
+}
+// A part the page asked for that is sent on elsewhere: asked for all the same, under the address its
+// playlist names. The answer comes under another, which no playlist names. Noted whether or not its
+// playlist was read yet, as the answers are.
+chrome.webRequest.onBeforeRedirect.addListener((details) => {
+  if (details.tabId < 0 || details.initiator === SELF_INITIATOR || details.url.length > MAX_URL_LENGTH) return;
+  noteAsked(details.tabId, details.url, details.timeStamp, details.documentId);
+}, { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] });
+
+// Whether a row's parts were asked for by that page from lo until hi: yes, no, or unknown, for a row
+// not read or whose requests then are no longer all known.
+// Playing asks for one part after another; one alone, or only what starts the stream, is also what a
+// player reading ahead asks for: unknown then. So is one address asked for again, which is all a
+// playlist of byte ranges in a single file, or of a single part, ever shows: such a stream isn't
+// told apart by address.
+function askedForParts(entry, documentId, lo, hi) {
+  if (!partsOf.has(entry.id)) return 'unknown';
+  const inits = initsOf.get(entry.id) || new Set();
+  const record = partHits.get(entry.id) || { hits: [], lost: 0 };
+  const then = record.hits.filter((hit) => hit.documentId === documentId && hit.time >= lo && hit.time < hi);
+  const asked = new Set(then.filter((hit) => !inits.has(hit.url)).map((hit) => hit.url));
+  if (asked.size >= 2) return 'yes';
+  if (then.length) return 'unknown';
+  return record.lost >= lo ? 'unknown' : 'no';
+}
+
+// A video file's request that was redirected: the first address the page asked for, by request,
+// until the request ends, however it ends. A few hundred at most, the oldest dropped.
+const redirectedFrom = new Map();
+const MAX_REDIRECTS = 200;
+chrome.webRequest.onBeforeRedirect.addListener((details) => {
+  if (details.initiator === SELF_INITIATOR || details.url.length > MAX_URL_LENGTH) return;
+  if (!redirectedFrom.has(details.requestId)) redirectedFrom.set(details.requestId, { url: details.url, tabId: details.tabId });
+  if (redirectedFrom.size > MAX_REDIRECTS) redirectedFrom.delete(redirectedFrom.keys().next().value);
+}, { urls: ['<all_urls>'], types: ['media'] });
+const requestEnded = (details) => { redirectedFrom.delete(details.requestId); };
+chrome.webRequest.onCompleted.addListener(requestEnded, { urls: ['<all_urls>'], types: ['media'] });
+chrome.webRequest.onErrorOccurred.addListener(requestEnded, { urls: ['<all_urls>'], types: ['media'] });
 
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
@@ -142,9 +418,15 @@ chrome.webRequest.onHeadersReceived.addListener(
       contentRange: header('content-range'),
       contentLength: header('content-length'),
     });
-    if (!file && !isHlsResponse(response)) return;
+    if (!file && !isHlsResponse(response)) {
+      notePart(details, response.contentType);
+      return;
+    }
 
     const hasPage = details.initiator && details.initiator !== 'null';
+    // The final answer: a redirect's own answer comes before it is followed.
+    const from = file && redirectedFrom.get(details.requestId)?.url;
+    redirectedFrom.delete(details.requestId);
     const found = {
       url: details.url,
       time: details.timeStamp,
@@ -153,14 +435,11 @@ chrome.webRequest.onHeadersReceived.addListener(
       // counts, not the frame: a frame keeps its number when it moves on to another page.
       ...(details.tabId >= 0 && { frameId: details.frameId, documentId: details.documentId }),
       ...(file && { kind: 'file', ...file }),
+      // A file reached through a redirect: the address its video still names.
+      ...(from && { from }),
     };
-    if (details.tabId >= 0) {
-      record(details.tabId, found, details.frameId);
-    } else {
-      tabForInitiator(details.initiator).then((tabId) => {
-        if (tabId !== null) record(tabId, found);
-      });
-    }
+    if (details.tabId >= 0) record(details.tabId, found, details.frameId);
+    else workerStream(details.initiator, details.timeStamp);
   },
   { urls: ['<all_urls>'] },
   ['responseHeaders'],
@@ -174,6 +453,7 @@ let inspecting = false;
 function inspect(tabId, entry) {
   const queue = pending.get(tabId) || [];
   if (queue.length >= MAX_PENDING_PER_TAB) return; // It can still be played without this.
+  inspected.add(entry.id);
   queue.push(entry);
   pending.set(tabId, queue);
   runInspectQueue();
@@ -212,12 +492,10 @@ async function readLimited(response) {
 async function inspectOne(tabId, entry) {
   const key = tabKey(tabId);
   const stored = (await chrome.storage.session.get(key))[key] || [];
-  if (!stored.some((item) => item.url === entry.url)) return;
-  const known = stored.some((item) => (
-    item.referer === entry.referer && item.children?.includes(entry.url)
-  ));
-  if (known) return;
-
+  const ownRow = (item) => item.id === entry.id;
+  if (!stored.some(ownRow)) return;
+  // A quality its own page's master names is read too: for which parts it names, to tell which
+  // stream a video plays.
   // This read happens on its own as soon as a page loads, so it sends no cookies and follows no
   // redirects: a malicious page must not be able to make requests elsewhere under your identity.
   const read = () => fetch(entry.url, {
@@ -251,26 +529,33 @@ async function inspectOne(tabId, entry) {
       response = await read();
     }
     if (!response.ok) return;
-    info = parsePlaylist(await readLimited(response), response.url);
+    const { parts, inits, ...found } = parsePlaylist(await readLimited(response), response.url);
+    info = found;
+    if (parts) learnParts(tabId, entry.id, parts, inits);
   } catch {
     return; // Unread, it stays a row of its own and can still be played.
   } finally {
     await chrome.declarativeNetRequest.updateSessionRules({ removeRuleIds: [INSPECT_RULE_ID] });
   }
-  await updateTab(tabId, (entries) => entries.map((item) => (
-    item.url === entry.url ? { ...item, ...info } : item
-  )));
+  // Only to the row it was read for, that page's, as long as it is still on the list: another page's
+  // row of the same URL, or one added again since, is read for itself or stays as it is.
+  await updateTab(tabId, (entries) => (entries.some(ownRow)
+    ? entries.map((item) => (ownRow(item) ? { ...item, ...info } : item))
+    : entries));
 }
 
 // Playing in the page, with "Use Sniff Player when you press play" on (unless the person turns it
 // off): a video they press play on, and with "Play when the page loads" the one video of a page
 // that starts as it loads. A found video takes the place of the site's player
 // in the frame that loaded it, built into that page so that it makes the page's own requests. One
-// swap per tab at a time: the next video started takes over from the last. A frame where the
-// person went back to the site's player is left alone
-// until it navigates. Kept in storage.session, because this worker can stop at any time.
+// swap per tab at a time: the next video started takes over from the last. A page where the person
+// went back to the site's player is left alone. Kept in storage.session, because this worker can
+// stop at any time. A swap belongs to a page, by its document, not to its frame, which keeps its
+// number when it moves on to another page.
 const swapKey = (tabId) => `swap:${tabId}`;
 const claimed = new Set(); // Tabs with a swap starting, before storage has caught up.
+const noSwap = () => ({ frameId: null, documentId: null, declined: [] });
+const MAX_DECLINED = 20;
 
 async function swapSettings() {
   const stored = await chrome.storage.local.get(['swapOnPress', 'playInPage']);
@@ -278,7 +563,119 @@ async function swapSettings() {
 }
 
 async function swapState(tabId) {
-  return (await chrome.storage.session.get(swapKey(tabId)))[swapKey(tabId)] || { frameId: null, declined: [] };
+  return (await chrome.storage.session.get(swapKey(tabId)))[swapKey(tabId)] || noSwap();
+}
+
+// Changes to a tab's swap, one at a time, each from the state the last one left: a change decided
+// on an old state, with a wait in between, can't undo a newer one. The change returns the new
+// state, or nothing to leave it. Resolves to the states before and after, or null.
+// With confirm, the change is looked at again once written: one no longer true then, its page gone
+// meanwhile say, is undone, and the state before it stands.
+const swapLocks = new Map();
+async function saveSwap(tabId, state) {
+  if (state.documentId === null && !state.declined.length) await chrome.storage.session.remove(swapKey(tabId));
+  else await chrome.storage.session.set({ [swapKey(tabId)]: state });
+}
+function changeSwap(tabId, change, confirm = null) {
+  const run = async () => {
+    const state = await swapState(tabId);
+    const next = await change(state);
+    if (!next) return null;
+    await saveSwap(tabId, next);
+    if (confirm && !(await confirm())) {
+      await saveSwap(tabId, state);
+      return null;
+    }
+    return { before: state, after: next };
+  };
+  const done = (swapLocks.get(tabId) || Promise.resolve()).then(run, run);
+  const settled = done.catch(() => null);
+  swapLocks.set(tabId, settled);
+  return settled;
+}
+
+// Whether the frame still shows that page, as the browser has it now: a new page's first request can
+// come before the event of its navigation.
+async function stillOn(tabId, frameId, documentId) {
+  if (!documentId) return false;
+  const frame = await chrome.webNavigation.getFrame({ tabId, frameId }).catch(() => null);
+  return frame?.documentId === documentId;
+}
+
+// The pages frames have moved on to, as the browser tells: by tab and frame, the last one, a new
+// object each time. Work that waits notes them first, and after the wait goes on only if its page
+// is still the one there: an answer from the browser given just before the frame moved on isn't
+// enough. A page's first requests can come before the event of its own navigation, which doesn't
+// make that page out of date.
+const commits = new Map();
+const pageTurn = (tabId, frameId) => [commits.get(pressKey(tabId, 0)), commits.get(pressKey(tabId, frameId))];
+function samePageSince(tabId, frameId, documentId, turn) {
+  const [top, own] = pageTurn(tabId, frameId);
+  return (top === turn[0] || (frameId === 0 && top?.documentId === documentId))
+    && (own === turn[1] || own?.documentId === documentId);
+}
+async function stillOnSince(tabId, frameId, documentId, turn) {
+  return samePageSince(tabId, frameId, documentId, turn) && (await stillOn(tabId, frameId, documentId))
+    && samePageSince(tabId, frameId, documentId, turn);
+}
+
+// Whether a message comes from the page its frame shows now: a page on its way out says nothing of
+// the next one.
+const fromCurrentPage = (tabId, sender) => stillOnSince(tabId, sender.frameId, sender.documentId, pageTurn(tabId, sender.frameId));
+
+// Counted up, by tab, by every video the person chooses with the Sniff Player button: a swap started
+// before, still waiting for its page's answer, doesn't take over from the one chosen. Choices made
+// are kept, by number and page, the last few: once a newer one is taken, an older one's page lets go
+// of that choice's player, and of no newer one of its own.
+const choiceTurns = new Map();
+// Every choice and every swap that took over by itself, by tab, the last few, in the order they
+// began: { choice (the button's, or null), documentId, at, dropped }. A choice the page didn't use
+// after all, its video moved on meanwhile say, is dropped and outranks nothing.
+const openChoices = new Map();
+let operations = 0;
+const MAX_CHOICES = 20;
+const noteChoice = (tabId, made) => {
+  openChoices.set(tabId, [...(openChoices.get(tabId) || []).filter((each) => each.documentId !== made.documentId || each.choice !== null), made]
+    .slice(-MAX_CHOICES));
+};
+const letGoOf = (tabId, documentId, choice) => {
+  chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release', choice }, { documentId }).catch(() => {});
+};
+
+// A page takes the tab's swap, if it's still there as this is written, and still once written. The
+// page that had it is told to let go only after, and only that page: whatever its frame shows now is
+// left alone. unless, given the state, can keep the swap as it is.
+async function takeSwap(tabId, frameId, documentId, {
+  undecline = false, unlessDeclined = false, unless = null, turn = pageTurn(tabId, frameId),
+} = {}) {
+  const here = () => stillOnSince(tabId, frameId, documentId, turn);
+  const changed = await changeSwap(tabId, async (state) => {
+    if (unlessDeclined && state.declined.includes(documentId)) return null;
+    if (unless?.(state)) return null;
+    if (!(await here())) return null;
+    return {
+      frameId, documentId, declined: undecline ? state.declined.filter((id) => id !== documentId) : state.declined,
+    };
+  }, here);
+  const last = changed?.before;
+  if (last?.documentId && last.documentId !== documentId) {
+    chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release' }, { documentId: last.documentId }).catch(() => {});
+  }
+  return !!changed;
+}
+
+// A page lets go of the tab's swap. Only its own: a newer page's isn't its to drop.
+function dropSwap(tabId, documentId, { decline = false } = {}) {
+  if (!documentId) return Promise.resolve(null);
+  return changeSwap(tabId, (state) => {
+    const holds = state.documentId === documentId;
+    if (!holds && !decline) return null;
+    return {
+      frameId: holds ? null : state.frameId,
+      documentId: holds ? null : state.documentId,
+      declined: decline ? [...state.declined.filter((id) => id !== documentId), documentId].slice(-MAX_DECLINED) : state.declined,
+    };
+  });
 }
 
 // A video found in a frame where nobody has pressed play yet waits here, keyed by tab and frame,
@@ -293,29 +690,123 @@ const routeChanged = new Map();
 // one found earlier.
 const ROUTE_WAIT_MS = 2000;
 
-// Asked of the buttons' script in that frame, in the extension's isolated world: whether a real
-// press started a video there just now. A frame it leaves out answers by the press alone.
-async function pressedInFrame(tabId, frameId) {
+// Videos found before this worker started waited in the last one's memory, which the browser may
+// have stopped since. A press in the page they came from finds one in the list, which keeps the page
+// each was loaded by. Never in a page playing Sniff Player or one where the person went back to the
+// site's player. The latest press decides: one pressed after it, of another video say, stands over
+// it. Once one has played, not again in that page.
+const workerStarted = Date.now();
+let pressesCome = 0; // Presses of play, counted as they come.
+const lookedAfterRestart = new Map(); // By tab and frame: the page's latest press, and whether one played.
+async function pressAfterRestart(tabId, frameId, documentId, src, turn, order) {
+  if (!documentId) return;
+  const key = pressKey(tabId, frameId);
+  const last = lookedAfterRestart.get(key);
+  // A press that came before the last one looked at, whose own look at the frame took longer, is
+  // older: the newer one stands.
+  if (last?.documentId === documentId && (last.done || last.order > order)) return;
+  const press = { documentId, done: false, order };
+  lookedAfterRestart.set(key, press);
+  // After every wait: still the latest press, in the page still there.
+  const latest = () => lookedAfterRestart.get(key) === press && samePageSince(tabId, frameId, documentId, turn);
+  const state = await swapState(tabId);
+  if (!latest() || state.documentId === documentId || state.declined.includes(documentId)) return;
+  const stored = (await chrome.storage.session.get(tabKey(tabId)))[tabKey(tabId)] || [];
+  if (!latest()) return;
+  // That page's own. A video playing a file names it, and only that one will do; a stream's is the
+  // one the page loaded last, as a press before the restart would have found it.
+  const bare = (url) => url.split('#')[0];
+  const fromPage = stored
+    .filter((entry) => entry.documentId === documentId && entry.time < workerStarted)
+    .sort((a, b) => b.time - a.time);
+  const found = src
+    ? fromPage.find((entry) => bare(entry.url) === bare(src) || entry.from?.some((from) => bare(from) === bare(src)))
+    : fromPage.find((entry) => entry.kind !== 'file') || fromPage[0];
+  if (!found) return;
+  // The press may have started a new video, the next episode on a single-page site say: as after a
+  // change of address, that one gets a moment to be found, and plays instead.
+  await new Promise((resolve) => { setTimeout(resolve, ROUTE_WAIT_MS); });
+  // Meanwhile another press, the frame moving on to another page, a swap, a choice or a newer video
+  // may have come first: those stand.
+  if (!latest() || !(await stillOnSince(tabId, frameId, documentId, turn)) || !latest()) return;
+  const now = await swapState(tabId);
+  if (!latest() || now.documentId !== state.documentId || now.declined.includes(documentId) || claimed.has(tabId)
+    || waitingForPress.get(key)?.documentId === documentId) return;
+  press.done = true;
+  maybeEmbed(tabId, frameId, found, true);
+}
+
+// A press of play in a frame's current page.
+function pressedIn(tabId, sender, message, turn, order) {
+  const key = pressKey(tabId, sender.frameId);
+  const found = waitingForPress.get(key);
+  // One another page of the frame loaded isn't this page's, nor this press's to clear: that page may
+  // be the one there now, and this press late.
+  if (!found || found.documentId !== sender.documentId) {
+    pressAfterRestart(tabId, sender.frameId, sender.documentId, typeof message.src === 'string' ? message.src : '', turn, order);
+    return;
+  }
+  const play = () => {
+    const latest = waitingForPress.get(key);
+    if (!latest || latest.documentId !== sender.documentId) return;
+    waitingForPress.delete(key);
+    maybeEmbed(tabId, sender.frameId, latest, true);
+  };
+  if ((routeChanged.get(key) ?? 0) > found.since) setTimeout(play, ROUTE_WAIT_MS);
+  else play();
+}
+
+// Where a video found in a page goes: to that page, never to the next one in its frame.
+const toDocument = (tabId, documentId) => ({ target: { tabId, documentIds: [documentId] }, options: { documentId } });
+
+const samePage = (entry, found) => (found.documentId
+  ? entry.documentId === found.documentId
+  : !entry.documentId && entry.referer === found.referer);
+
+// A quality's playlist plays as its master, which offers every quality: the one master of the same
+// page that names this very URL, or failing that the one with a quality that is surely this one.
+// Otherwise as itself. The same rule as the list's rows and the Sniff Player button.
+async function asMaster(tabId, found) {
+  if (found.kind === 'file' || found.kind === 'master') return found;
+  const key = tabKey(tabId);
+  const stored = (await chrome.storage.session.get(key))[key] || [];
+  const page = stored.filter((entry) => samePage(entry, found));
+  const row = page.find((entry) => entry.url === found.url) || { ...found, kind: found.kind || 'media' };
+  if (row.kind === 'master') return row;
+  return masterOf(row, page) || found;
+}
+
+// Asked of the buttons' script in that page, in the extension's isolated world: whether a real
+// press started a video there just now.
+async function pressedInFrame(tabId, documentId) {
   const [result] = await chrome.scripting.executeScript({
-    target: { tabId, frameIds: [frameId] },
+    target: toDocument(tabId, documentId).target,
     func: () => globalThis.__sniffPlayerPressedRecently?.() ?? !!navigator.userActivation?.isActive,
   }).catch(() => []);
   return result?.result === true;
 }
 
-// A file found while its tab's swap was still looking for an earlier video, in the frame looking:
-// its turn comes next, if that swap finds nothing.
-const lookingIn = new Map(); // By tab: the frame.
-const newerFile = new Map(); // By tab: the latest one.
+// While a tab's swap is under way, what comes next waits for it: a press, or a file found in the
+// same page, which the site may have moved on to, gets its turn once it's done. A video another
+// page found meanwhile waits for a press there, as on any other page.
+const lookingIn = new Map(); // By tab: the frame and page.
+const comesNext = new Map(); // By tab: the frame, the video, and whether it was pressed.
 
 async function maybeEmbed(tabId, frameId, found, pressed = false) {
-  // A press arriving while another swap holds the tab keeps its video waiting for the next one.
+  if (!found.documentId) return undefined;
   const busy = () => {
-    if (pressed) waitForPress(tabId, frameId, found);
-    else if (found.kind === 'file' && lookingIn.get(tabId) === frameId) {
-      newerFile.set(tabId, found);
-      chrome.tabs.sendMessage(tabId, { sniff: true, type: 'newerFile', url: found.url }, { frameId }).catch(() => {});
-    }
+    const looking = lookingIn.get(tabId);
+    const samePlace = looking?.frameId === frameId && looking.documentId === found.documentId;
+    const next = comesNext.get(tabId);
+    const nextHere = next?.frameId === frameId && next.found.documentId === found.documentId;
+    if (pressed) comesNext.set(tabId, { frameId, found, pressed });
+    else if (found.kind === 'file' && samePlace) {
+      // The site moving on in the page being looked at. A press in another place since goes first,
+      // and isn't this one's: the file waits there as any other.
+      if (next?.pressed && !nextHere) waitForPress(tabId, frameId, found);
+      else comesNext.set(tabId, { frameId, found, pressed: next?.pressed === true });
+      chrome.tabs.sendMessage(tabId, { sniff: true, type: 'newerFile', url: found.url }, toDocument(tabId, found.documentId).options).catch(() => {});
+    } else if (!samePlace) waitForPress(tabId, frameId, found);
   };
   if (claimed.has(tabId)) return busy();
   const { onPress, onLoad } = await swapSettings();
@@ -323,52 +814,68 @@ async function maybeEmbed(tabId, frameId, found, pressed = false) {
   if (claimed.has(tabId)) return busy();
   // Taken before anything else waits, so that the playlists of one video make one swap.
   claimed.add(tabId);
-  lookingIn.set(tabId, frameId);
-  let next = null;
+  lookingIn.set(tabId, { frameId, documentId: found.documentId });
+  const choice = choiceTurns.get(tabId);
+  const at = (operations += 1);
+  const turn = pageTurn(tabId, frameId);
+  // The page that loaded it, and only that page: a frame that has moved on gets nothing of it.
+  const { target, options } = toDocument(tabId, found.documentId);
   try {
     const state = await swapState(tabId);
-    if (state.declined.includes(frameId)) return;
+    if (state.declined.includes(found.documentId)) return undefined;
     const tab = await chrome.tabs.get(tabId).catch(() => null);
-    if (!tab || !/^https?:/.test(tab.url || '')) return;
-    // The frame playing Sniff Player already has the script, and decides there whether a video
+    if (!tab || !/^https?:/.test(tab.url || '')) return undefined;
+    // The page playing Sniff Player already has the script, and decides there whether a video
     // found after its site rebuilt the player, the next episode say, follows on without a press.
-    if (!onLoad && state.frameId !== frameId && !(await pressedInFrame(tabId, frameId))) {
-      waitForPress(tabId, frameId, found);
-      return;
+    if (!onLoad && state.documentId !== found.documentId && !(await pressedInFrame(tabId, found.documentId))) {
+      if (await stillOnSince(tabId, frameId, found.documentId, turn)) waitForPress(tabId, frameId, found);
+      return undefined;
     }
+    if (!(await stillOnSince(tabId, frameId, found.documentId, turn))) return undefined;
     waitingForPress.delete(pressKey(tabId, frameId));
-    await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [frameId] },
-      files: ['vendor/hls.min.js', 'ui.js', 'embed.js'],
-    });
+    const chosen = await asMaster(tabId, found);
+    await chrome.scripting.executeScript({ target, files: ['vendor/hls.min.js', 'ui.js', 'embed.js'] });
     const { fillOnPlay, unfillOnEnd, skipAds } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd', 'skipAds']);
     const result = await chrome.tabs.sendMessage(tabId, {
-      sniff: true, type: 'embed', url: found.url, kind: found.kind, title: tab.title,
+      sniff: true, type: 'embed', url: chosen.url, kind: chosen.kind, title: tab.title, time: found.time,
       fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds !== false, onPress, onLoad,
-    }, { frameId });
-    if (!result?.ok) {
-      next = newerFile.get(tabId);
-      return;
+    }, options);
+    // One swap per tab: a video started in another frame takes over from the last one. Not from one
+    // the person chose meanwhile: this page then lets go of its own again.
+    if (result?.ok) {
+      const unless = (now) => choiceTurns.get(tabId) !== choice && now.documentId !== found.documentId;
+      if (await takeSwap(tabId, frameId, found.documentId, { unless, turn })) {
+        // Taken over by itself, after any choice begun before it: one of those told of later lets go.
+        noteChoice(tabId, { choice: null, documentId: found.documentId, at });
+      } else if ((await swapState(tabId)).documentId !== found.documentId) {
+        chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release' }, options).catch(() => {});
+      }
     }
-    // One swap per tab: a video started in another frame takes over from the last one.
-    if (state.frameId !== null && state.frameId !== frameId) {
-      await chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release' }, { frameId: state.frameId }).catch(() => {});
-    }
-    await chrome.storage.session.set({ [swapKey(tabId)]: { ...state, frameId } });
   } catch {
-    // The frame is gone, or the browser doesn't let extensions run on it.
+    // The page is gone, or the browser doesn't let extensions run on it.
   } finally {
+    const next = comesNext.get(tabId);
     claimed.delete(tabId);
     lookingIn.delete(tabId);
-    newerFile.delete(tabId);
-    if (next && next.url !== found.url) maybeEmbed(tabId, frameId, next);
+    comesNext.delete(tabId);
+    if (next && (next.found.url !== found.url || next.found.documentId !== found.documentId)) {
+      maybeEmbed(tabId, next.frameId, next.found, next.pressed);
+    }
   }
+  return undefined;
 }
 
-// The Sniff Player button on a video: what that page loaded, newest first, with the person's
-// press standing in for the setting. A video playing from a file names its URL; a stream plays
-// through a blob, so it's what the page (or, from a service worker, its origin) loaded last.
-async function swapHere(tabId, sender, src) {
+// The Sniff Player button on a video: what that page loaded, with the person's press standing in
+// for the setting. A video playing from a file names its URL. A stream plays through a blob, which
+// names nothing: of the page's streams, the one video whose playlist that video's latest load could
+// have asked for, from a moment before it and before another video of the page loaded one after it.
+// A blob of a whole file, made by the page from bytes it holds, is no stream on the list, nor is a
+// blob whose load wasn't seen. When it can't be told, the site's player stays, and the button says so.
+const LOAD_SLACK_MS = 500;
+const RACE_MS = 2000;
+async function swapHere(tabId, sender, {
+  src, blob, stream, streams, since, until, before,
+}) {
   // A swap starting on its own holds the tab for a few seconds; wait for it rather than fail.
   for (let waited = 0; claimed.has(tabId) && waited < 15000; waited += 200) {
     await new Promise((resolve) => { setTimeout(resolve, 200); });
@@ -378,28 +885,68 @@ async function swapHere(tabId, sender, src) {
   try {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab || !/^https?:/.test(tab.url || '')) return { ok: false, reason: 'blocked' };
+    if (!sender.documentId) return { ok: false, reason: 'unknown' };
     const key = tabKey(tabId);
-    const fromPage = groupEntries((await chrome.storage.session.get(key))[key] || [])
-      .filter((entry) => (entry.documentId
-        ? entry.documentId === sender.documentId
-        : entry.frameId === undefined && entry.referer === `${sender.origin}/`))
-      .sort((a, b) => b.time - a.time);
+    // That page's own, by its document: nothing another page loaded, nor a page's service worker.
+    const stored = (await chrome.storage.session.get(key))[key] || [];
+    const fromPage = stored.filter((entry) => entry.documentId === sender.documentId);
     const bare = (url) => url.split('#')[0];
-    const found = (src && fromPage.find((entry) => bare(entry.url) === bare(src))) || fromPage[0];
+    let found;
+    if (src) {
+      // That file, under the address it was asked for or, redirected, one it came from in this
+      // page. Never another video's: one not on the list stays with the site.
+      found = fromPage.find((entry) => bare(entry.url) === bare(src) || entry.from?.some((from) => bare(from) === bare(src)));
+      if (!found) return { ok: false, reason: 'unknown' };
+    } else if (blob) {
+      // Only a stream's blob, from a load seen begin: a stream is no file on the list.
+      if (!stream || !(since > 0)) return { ok: false, reason: 'unknown' };
+      const lo = since - LOAD_SLACK_MS;
+      const hi = until > 0 ? until : Infinity;
+      // Before this worker started, nothing of the page's requests is known; a service worker of
+      // the site's may have fetched this video's stream, out of sight; another video of the page
+      // began to load a stream just before or after this one, each asking for parts in no order to
+      // go by. Which stream it plays can't be told then.
+      if (lo < workerStarted || (workerStreams.get(sender.origin) || 0) >= lo || streams > 1
+        || (before > 0 && since - before < RACE_MS) || (until > 0 && until - since < RACE_MS)) {
+        return { ok: false, reason: 'unknown' };
+      }
+      // The one video whose stream's parts this page asked for since it began to load, until
+      // another video began to; every other stream of the page known not to have been. A playlist
+      // asked for, early or polled, is no proof: a page may read one it never plays.
+      const videos = groupVideos(fromPage.filter((entry) => entry.kind !== 'file'));
+      const verdicts = videos.map((group) => {
+        const each = group.members.filter((entry) => entry.kind !== 'master')
+          .map((entry) => askedForParts(entry, sender.documentId, lo, hi));
+        if (each.includes('yes')) return 'yes';
+        return each.includes('unknown') ? 'unknown' : 'no';
+      });
+      const picked = videos.filter((_group, index) => verdicts[index] === 'yes');
+      if (picked.length !== 1 || verdicts.includes('unknown')) return { ok: false, reason: 'unknown' };
+      found = picked[0].entry;
+    }
     if (!found) return { ok: false };
     await chrome.scripting.executeScript({
-      target: { tabId, frameIds: [sender.frameId] },
+      target: toDocument(tabId, sender.documentId).target,
       files: ['vendor/hls.min.js', 'ui.js', 'embed.js'],
     });
     const { fillOnPlay, unfillOnEnd, skipAds } = await chrome.storage.local.get(['fillOnPlay', 'unfillOnEnd', 'skipAds']);
+    // The person's choice, as of now: a swap started before it doesn't take over from it. The page
+    // tells of it again with this number once swapped, and only the newest choice is taken then.
+    const choice = (choiceTurns.get(tabId) || 0) + 1;
+    choiceTurns.set(tabId, choice);
+    noteChoice(tabId, { choice, documentId: sender.documentId, at: (operations += 1) });
     return {
-      ok: true, url: found.url, kind: found.kind, title: tab.title,
+      ok: true, choice, url: found.url, kind: found.kind, title: tab.title,
       fillOnPlay: fillOnPlay === true, unfillOnEnd: unfillOnEnd === true, skipAds: skipAds !== false,
     };
   } catch {
     return { ok: false, reason: 'blocked' };
   } finally {
     claimed.delete(tabId);
+    // A press of play that waited for this goes on now.
+    const next = comesNext.get(tabId);
+    comesNext.delete(tabId);
+    if (next) maybeEmbed(tabId, next.frameId, next.found, next.pressed);
   }
 }
 
@@ -427,65 +974,94 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     // The person pressed play in this frame: a video found there before the press swaps now.
     // One found before the site last changed its address may belong to the page left: the press
     // first gives the video it started a moment to be found, which then plays instead. If none is,
-    // the earlier one plays, as on a site that only tidied its address.
-    const key = pressKey(tabId, sender.frameId);
-    const found = waitingForPress.get(key);
-    if (!found) return false;
-    const play = () => {
-      const latest = waitingForPress.get(key);
-      if (!latest) return;
-      waitingForPress.delete(key);
-      maybeEmbed(tabId, sender.frameId, latest, true);
-    };
-    if ((routeChanged.get(key) ?? 0) > found.since) setTimeout(play, ROUTE_WAIT_MS);
-    else play();
+    // the earlier one plays, as on a site that only tidied its address. A press arriving from a page
+    // its frame has left since changes nothing for the page there now.
+    const turn = pageTurn(tabId, sender.frameId);
+    pressesCome += 1;
+    const order = pressesCome;
+    stillOnSince(tabId, sender.frameId, sender.documentId, turn).then((current) => {
+      if (current) pressedIn(tabId, sender, message, turn, order);
+    });
     return false;
   }
   if (message.type === 'swapHere') {
-    swapHere(tabId, sender, typeof message.src === 'string' ? message.src : '').then(sendResponse);
+    swapHere(tabId, sender, {
+      src: typeof message.src === 'string' ? message.src : '', blob: message.blob === true, stream: message.stream === true,
+      streams: Number(message.streams) || 0,
+      since: Number(message.since) || 0, until: Number(message.until) || 0, before: Number(message.before) || 0,
+    }).then(sendResponse);
     return true;
   }
   if (message.type === 'pressedSwap') {
-    // The person pressed Sniff Player on a video in this frame, and it has swapped: it becomes the
-    // tab's swap, even in a frame where they had gone back to the site's player.
-    swapState(tabId).then(async (state) => {
-      if (state.frameId !== null && state.frameId !== sender.frameId) {
-        await chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release' }, { frameId: state.frameId }).catch(() => {});
+    // The person pressed Sniff Player on a video in this page, and it has swapped: it becomes the
+    // tab's swap, even in a page where they had gone back to the site's player, and over a swap
+    // started before that hasn't taken over yet. Only from the page there now, and only the newest
+    // choice: one told of late, after the person chose another, lets go of its player instead.
+    // A page that doesn't name its choice: the last one it made, if any. One made without the
+    // button counts from when it comes.
+    const choices = openChoices.get(tabId) || [];
+    const own = Number.isInteger(message.choice) ? choices.find((each) => each.choice === message.choice)
+      : choices.findLast((each) => each.documentId === sender.documentId && each.choice !== null);
+    const choice = own?.choice ?? (Number.isInteger(message.choice) ? message.choice : null);
+    const at = own?.at ?? (operations += 1);
+    // In order of coming: a later one's look at the frame may answer first.
+    const turn = pageTurn(tabId, sender.frameId);
+    stillOnSince(tabId, sender.frameId, sender.documentId, turn).then(async (current) => {
+      if (!current) return;
+      // A choice no longer noted is older than the last few: it lets go.
+      if (!own && choice !== null) {
+        letGoOf(tabId, sender.documentId, choice);
+        return;
       }
-      await chrome.storage.session.set({ [swapKey(tabId)]: {
-        frameId: sender.frameId, declined: state.declined.filter((id) => id !== sender.frameId),
-      } });
+      if (!own) {
+        choiceTurns.set(tabId, (choiceTurns.get(tabId) || 0) + 1);
+        noteChoice(tabId, { choice: choiceTurns.get(tabId), documentId: sender.documentId, at });
+      }
+      const newest = () => !(openChoices.get(tabId) || []).some((each) => each.at > at && !each.dropped);
+      if (!newest()) {
+        if (choice !== null) letGoOf(tabId, sender.documentId, choice);
+        return;
+      }
+      const took = await takeSwap(tabId, sender.frameId, sender.documentId, {
+        undecline: true, unless: () => !newest(), turn,
+      });
+      if (!took) {
+        if (choice !== null && !newest()) letGoOf(tabId, sender.documentId, choice);
+        return;
+      }
+      // The pages of older choices let go of those choices' players, once. They stay noted: one
+      // that tells of its swap later still finds its choice older.
+      for (const each of openChoices.get(tabId) || []) {
+        if (each.at < at && each.choice !== null && !each.letGo && each.documentId !== sender.documentId) {
+          each.letGo = true;
+          letGoOf(tabId, each.documentId, each.choice);
+        }
+      }
     });
-    return false;
-  }
-  if (message.type === 'fileAgain') {
-    // Found in this frame before, and now in a player the site put a new video in.
-    maybeEmbed(tabId, sender.frameId, { url: message.url, kind: 'file' });
+  } else if (message.type === 'choiceDropped') {
+    // The button's answer came too late for its video, which had moved on: that choice outranks
+    // nothing.
+    const made = (openChoices.get(tabId) || []).find((each) => each.choice === message.choice && each.documentId === sender.documentId);
+    if (made) made.dropped = true;
+  } else if (message.type === 'swapped') {
+    // A page swapped a video in again by itself: one it had handed back, played once more.
+    takeSwap(tabId, sender.frameId, sender.documentId, { unlessDeclined: true });
+  } else if (message.type === 'fileAgain') {
+    // Found in this page before, and now in a player the site put a new video in.
+    maybeEmbed(tabId, sender.frameId, { url: message.url, kind: 'file', documentId: sender.documentId });
   } else if (message.type === 'rebuilt') {
-    playerRebuilt(tabId, sender.frameId, message.url, message.ms);
+    fromCurrentPage(tabId, sender).then((current) => {
+      if (current) playerRebuilt(tabId, sender.frameId, sender.documentId, message.url, message.ms);
+    });
   } else if (message.type === 'gone') {
     // The site took its player away for good, without the person choosing the site's player.
-    swapState(tabId).then((state) => {
-      if (state.frameId !== sender.frameId) return;
-      chrome.storage.session.set({ [swapKey(tabId)]: { ...state, frameId: null } });
-    });
+    dropSwap(tabId, sender.documentId);
   } else if (message.type === 'restored') {
-    swapState(tabId).then((state) => {
-      if (state.frameId !== sender.frameId) return;
-      chrome.storage.session.set({ [swapKey(tabId)]: { frameId: null, declined: [...state.declined, sender.frameId] } });
-    });
-  } else if (message.type === 'swapped') {
-    // A frame swapped a video in again by itself: one it had handed back, played once more.
-    swapState(tabId).then(async (state) => {
-      if (state.declined.includes(sender.frameId)) return;
-      if (state.frameId !== null && state.frameId !== sender.frameId) {
-        await chrome.tabs.sendMessage(tabId, { sniff: true, type: 'release' }, { frameId: state.frameId }).catch(() => {});
-      }
-      await chrome.storage.session.set({ [swapKey(tabId)]: { ...state, frameId: sender.frameId } });
-    });
+    // The person went back to the site's player in this page: nothing swaps in there by itself.
+    fromCurrentPage(tabId, sender).then((current) => (current ? dropSwap(tabId, sender.documentId, { decline: true }) : null));
   } else if (message.type === 'prepareFill') {
     swapState(tabId).then(async (state) => {
-      if (state.frameId !== sender.frameId) return sendResponse(false);
+      if (!sender.documentId || state.documentId !== sender.documentId) return sendResponse(false);
       const ancestors = await ancestorsOf(tabId, sender.frameId).catch(() => []);
       if (ancestors.length) {
         await chrome.scripting.executeScript({ target: { tabId, frameIds: ancestors }, files: ['embed.js'] }).catch(() => {});
@@ -504,26 +1080,47 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // than the navigation stay, so a late event can't wipe what the new page has already loaded.
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.documentLifecycle === 'prerender') return;
-  swapState(details.tabId).then((state) => {
-    if (details.frameId === 0) return chrome.storage.session.remove(swapKey(details.tabId));
-    if (state.frameId !== details.frameId && !state.declined.includes(details.frameId)) return null;
-    return chrome.storage.session.set({ [swapKey(details.tabId)]: {
-      frameId: state.frameId === details.frameId ? null : state.frameId,
-      declined: state.declined.filter((id) => id !== details.frameId),
-    } });
+  commits.set(pressKey(details.tabId, details.frameId), { documentId: details.documentId });
+  // The page that left takes its swap with it; the one that came may have taken it already.
+  changeSwap(details.tabId, (state) => {
+    if (details.frameId === 0) {
+      return state.documentId === details.documentId ? { ...state, declined: [] } : noSwap();
+    }
+    if (state.frameId !== details.frameId || state.documentId === details.documentId) return null;
+    return { ...state, frameId: null, documentId: null };
   });
-  waitingForPress.delete(pressKey(details.tabId, details.frameId));
-  routeChanged.delete(pressKey(details.tabId, details.frameId));
-  if (details.frameId !== 0) return;
-  forgetRebuilt(details.tabId);
-  for (const map of [waitingForPress, routeChanged]) {
-    for (const key of map.keys()) if (key.startsWith(`${details.tabId}:`)) map.delete(key);
+  // What was kept for the pages that left: not for this one, whose first video may have come first.
+  const key = pressKey(details.tabId, details.frameId);
+  const left = (each) => each?.documentId !== details.documentId;
+  if (left(waitingForPress.get(key))) waitingForPress.delete(key);
+  if (left(lookedAfterRestart.get(key))) lookedAfterRestart.delete(key);
+  routeChanged.delete(key);
+  const last = rebuilt.get(details.tabId);
+  if (last && (details.frameId === 0 || last.frameId === details.frameId) && left(last)) rebuilt.delete(details.tabId);
+  for (const [each, latest] of lastAgain) {
+    if (each !== key && !(details.frameId === 0 && each.startsWith(`${details.tabId}:`))) continue;
+    for (const [url, again] of latest) if (left(again.found)) latest.delete(url);
   }
-  const seen = seenByTab.get(details.tabId);
-  seenByTab.delete(details.tabId);
-  updateTab(details.tabId, (entries) => entries.filter((entry) => (
-    Math.max(entry.time, seen?.get(entry.url) ?? 0) >= details.timeStamp
-  )));
+  // The list keeps the rows of pages still in the tab's frames, as the browser has them, and of this
+  // one: a page whose first video came before the event of its own navigation keeps it, and one
+  // that left, in this frame or with the top page, keeps nothing, whenever its videos came.
+  updateTab(details.tabId, async (entries) => {
+    const there = new Map();
+    const kept = [];
+    for (const entry of entries) {
+      const at = `${entry.frameId} ${entry.documentId}`;
+      if (entry.documentId !== details.documentId && !there.has(at)) {
+        there.set(at, entry.documentId ? stillOn(details.tabId, entry.frameId, entry.documentId) : false);
+      }
+      if (entry.documentId === details.documentId || (await there.get(at))) kept.push(entry);
+    }
+    return kept.length === entries.length ? entries : kept;
+  });
+  if (details.frameId !== 0) return;
+  // The top page moved on: every frame's page left with it.
+  for (const map of [waitingForPress, routeChanged, lookedAfterRestart, commits]) {
+    for (const each of map.keys()) if (each.startsWith(`${details.tabId}:`) && each !== key) map.delete(each);
+  }
 });
 
 chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
@@ -531,14 +1128,26 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((details) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  chrome.storage.session.remove(swapKey(tabId));
+  closedTabs.add(tabId);
+  if (closedTabs.size > MAX_CLOSED_TABS) closedTabs.delete(closedTabs.values().next().value);
   forgetRebuilt(tabId);
-  for (const map of [waitingForPress, routeChanged]) {
+  // A closed tab's pages are gone: anything decided for them is dropped, and work still under way
+  // for them finds their documents gone.
+  for (const map of [waitingForPress, routeChanged, lookedAfterRestart]) {
     for (const key of map.keys()) if (key.startsWith(`${tabId}:`)) map.delete(key);
   }
   pending.delete(tabId);
   seenByTab.delete(tabId);
-  // Through the same queue, so a write in progress can't put the data back after the removal.
+  badgeTries.delete(tabId);
+  badgeTurns.delete(tabId);
+  shownLists.delete(tabId);
+  choiceTurns.delete(tabId);
+  openChoices.delete(tabId);
+  recentParts.delete(tabId);
+  for (const key of commits.keys()) if (key.startsWith(`${tabId}:`)) commits.delete(key);
+  for (const [requestId, redirect] of redirectedFrom) if (redirect.tabId === tabId) redirectedFrom.delete(requestId);
+  // Through the same queues, so a write in progress can't put the data back after the removal.
+  changeSwap(tabId, () => noSwap()).then(() => swapLocks.delete(tabId));
   updateTab(tabId, () => []).then(() => tabLocks.delete(tabId));
   chrome.declarativeNetRequest.getSessionRules().then((rules) => (
     chrome.declarativeNetRequest.updateSessionRules({

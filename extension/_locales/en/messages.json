@@ -190,5 +190,11 @@
   },
   "sniffBlocked": {
     "message": "Sniff Player can't play in this page."
+  },
+  "sniffNotFound": {
+    "message": "Sniff Player can't tell where this video comes from, so the site's player keeps it."
+  },
+  "copyFailed": {
+    "message": "Couldn't copy"
   }
 }

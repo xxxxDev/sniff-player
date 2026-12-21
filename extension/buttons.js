@@ -173,11 +173,20 @@
   // The first in the page's order, so the control itself rather than the icon in it. Not one the
   // site hides: a player shows only the controls that work.
   // Never a link or a form's submit button, which a player's box can hold too (a suggested video
-  // labelled with these words, say).
+  // labelled with these words, say). Nor anything inside a button that sends or resets a form, which
+  // a button with no type in a form does, nor one tied to a form elsewhere by its form attribute. A
+  // label passes a click on to its control, so a label's control counts as pressed too.
+  const formAction = (control) => !!control?.form && ['submit', 'reset', 'image'].includes(control.type);
+  function sendsOrLeaves(element) {
+    if (element.closest('a[href]') || element.matches('[type="submit"], [type="reset"], [type="image"]')) return true;
+    if (formAction(element.closest('button, input'))) return true;
+    const label = element.closest('label');
+    return !!label && (formAction(label.control) || !!label.control?.closest('a[href]'));
+  }
   function siteControl(target, pattern) {
     if (!target || target.tagName === 'VIDEO') return null;
     return [...target.querySelectorAll('[aria-label], [title], [class]')].find((element) => {
-      if (element.closest('a[href]') || element.matches('[type="submit"]')) return false;
+      if (sendsOrLeaves(element)) return false;
       const label = `${element.getAttribute('aria-label') || ''} ${element.getAttribute('title') || ''} ${element.getAttribute('class') || ''}`;
       return pattern.test(label) && element.checkVisibility();
     }) || null;
@@ -301,7 +310,8 @@
       const { control, player, marks } = siteFilled;
       siteFilled = null;
       setTimeout(() => {
-        if (control.isConnected && stillFilled(player, marks)) control.click();
+        // The site may have changed it meanwhile.
+        if (control.isConnected && !sendsOrLeaves(control) && stillFilled(player, marks)) control.click();
       }, SITE_SETTLE_MS);
     }
   }
@@ -425,17 +435,91 @@
   // Sniff Player, in the site player's place. The worker picks what this frame loaded and puts
   // the player's script in; the script runs in this same isolated world, so it gets the very
   // video that was pressed.
+  // The page's streams playing here, shadow roots included, besides the one hidden under Sniff
+  // Player: with more than one, a blob doesn't tell whose stream is whose.
+  function allVideosHere(root = document, found = new Set()) {
+    root.querySelectorAll('*').forEach((element) => {
+      if (element instanceof HTMLVideoElement) found.add(element);
+      const shadow = element instanceof HTMLElement && chrome.dom.openOrClosedShadowRoot(element);
+      if (shadow) allVideosHere(shadow, found);
+    });
+    return found;
+  }
+  function streamsHere(video) {
+    const videos = allVideosHere().add(video);
+    const ours = embedded()?.video;
+    return [...videos].filter((each) => each !== ours && each.isConnected && each.currentSrc.startsWith('blob:')
+      && !each.closest('[data-sniff-hidden]')).length;
+  }
+
+  // When each video last began to load a stream, and every such load in this page, of videos taken
+  // away since too: the worker matches the playlists the page loaded to the video pressed by these.
+  const streamLoads = new WeakMap();
+  const allStreamLoads = [];
+  const MAX_STREAM_LOADS = 50;
+  function loadedStream(video) {
+    const at = Date.now();
+    streamLoads.set(video, at);
+    allStreamLoads.push({ at, video: new WeakRef(video) });
+    if (allStreamLoads.length > MAX_STREAM_LOADS) allStreamLoads.shift();
+  }
+  function streamLoadOf(video) {
+    const since = streamLoads.get(video) || 0;
+    const others = allStreamLoads.filter((load) => load.video.deref() !== video);
+    const later = others.filter((load) => load.at > since).map((load) => load.at);
+    const earlier = others.filter((load) => load.at <= since).map((load) => load.at);
+    return { since, until: later.length ? Math.min(...later) : 0, before: earlier.length ? Math.max(...earlier) : 0 };
+  }
+  // A video in a shadow root loads out of the document's sight: its own loads are watched once its
+  // buttons show.
+  const watchedLoads = new WeakSet();
+  function watchLoads(video) {
+    if (watchedLoads.has(video) || video.getRootNode() === document) return;
+    watchedLoads.add(video);
+    video.addEventListener('loadstart', (event) => {
+      if (event.isTrusted && video.currentSrc.startsWith('blob:')) loadedStream(video);
+    });
+  }
+
+  // Whether a blob is a stream's: a page's media source can't be read, a file's bytes can. Not
+  // known in time, it counts as neither.
+  async function blobIsStream(src) {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 1500);
+    try {
+      await fetch(src, { signal: stop.signal });
+      stop.abort();
+      return false;
+    } catch {
+      return stop.signal.aborted ? null : true;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async function playInSniffPlayer(video) {
+    const src = video.currentSrc;
+    const load = streamLoadOf(video);
+    const blob = src.startsWith('blob:');
     let answer = null;
     try {
+      const stream = blob && (await blobIsStream(src)) === true;
       answer = await chrome.runtime.sendMessage({
-        sniff: true, type: 'swapHere', src: /^https?:/.test(video.currentSrc) ? video.currentSrc : '',
+        sniff: true, type: 'swapHere', src: /^https?:/.test(src) ? src : '', blob, stream, streams: streamsHere(video),
+        ...load,
       });
     } catch {
       // Cut off from the extension, or the worker didn't answer.
     }
+    // While the worker looked, the site may have moved on to another video: the answer is for the last.
+    if (answer?.ok && (video.currentSrc !== src || (streamLoads.get(video) || 0) !== load.since)) {
+      // That choice is not made after all: it doesn't outrank one made before it.
+      chrome.runtime.sendMessage({ sniff: true, type: 'choiceDropped', choice: answer.choice }).catch(() => {});
+      answer = null;
+    }
     if (!answer?.ok || !video.isConnected) {
-      showTip(answer?.reason === 'blocked' ? t('sniffBlocked') : t('sniffNeedsPlay'));
+      const reasons = { blocked: t('sniffBlocked'), unknown: t('sniffNotFound') };
+      showTip(reasons[answer?.reason] || t('sniffNeedsPlay'));
       return;
     }
     leaveHere();
@@ -483,6 +567,7 @@
 
   function placeButtons(video) {
     if (!wanted) return;
+    watchLoads(video);
     const pipAllowed = document.pictureInPictureEnabled && !video.disablePictureInPicture;
     // On Sniff Player itself, the Sniff Player button has nothing to do.
     const showing = { buttonPip: wanted.buttonPip && pipAllowed, buttonFill: wanted.buttonFill, buttonSniff: wanted.buttonSniff && !isEmbedded(video) };
@@ -706,7 +791,9 @@
   let lastPress = -Infinity;
   let endedAt = -Infinity;
   document.addEventListener('loadstart', (event) => {
-    if (event.isTrusted) loadStarted.set(event.target, Date.now());
+    if (!event.isTrusted) return;
+    loadStarted.set(event.target, Date.now());
+    if (event.target instanceof HTMLVideoElement && event.target.currentSrc.startsWith('blob:')) loadedStream(event.target);
   }, true);
   function mayStart(video) {
     if (mayGoOn.has(video) || startedPlayers.has(playerOf(video))) return true;
@@ -755,7 +842,8 @@
     pressedPlay.add(video);
     lastPressedPlay = Date.now();
     try {
-      chrome.runtime.sendMessage({ sniff: true, type: 'pressedPlay' }).catch(() => {});
+      const src = /^https?:/.test(video.currentSrc) ? video.currentSrc : '';
+      chrome.runtime.sendMessage({ sniff: true, type: 'pressedPlay', src }).catch(() => {});
     } catch {
       // Cut off from the extension.
     }

@@ -17,6 +17,7 @@ globalThis.SniffPlayerUI = (() => {
     exitFullscreen: 'M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5v5zm2-11V5h-2v5h5V8h-3z',
     copy: 'M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z',
     copied: 'M9 16.2 4.8 12l-1.4 1.4L9 19 21 7l-1.4-1.4L9 16.2z',
+    copyFailed: 'M18.3 5.7 16.9 4.3 12 9.2 7.1 4.3 5.7 5.7l4.9 4.9-4.9 4.9 1.4 1.4 4.9-4.9 4.9 4.9 1.4-1.4-4.9-4.9z',
     pip: 'M19 11h-8v6h8v-6zm4 8V5a2 2 0 0 0-2-2H3a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h18a2 2 0 0 0 2-2zm-2 0H3V5h18v14z',
     original: 'M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z',
   };
@@ -377,10 +378,26 @@ globalThis.SniffPlayerUI = (() => {
 
     const copyButton = part('copy');
     setIcon(copyButton, 'copy', t('copyUrl'));
+    // Copied only once the clipboard took it. Without a clipboard here, or refused, the button says so
+    // for a moment and can be pressed again.
+    // Only the last press shows: an earlier one answering late, or one answering after the player
+    // was taken away, changes nothing.
+    let copyTimer = 0;
+    let copyPress = 0;
+    let gone = false;
     copyButton.addEventListener('click', async () => {
-      await navigator.clipboard.writeText(src).catch(() => {});
-      setIcon(copyButton, 'copied', t('copied'));
-      setTimeout(() => setIcon(copyButton, 'copy', t('copyUrl')), 1200);
+      const press = ++copyPress;
+      clearTimeout(copyTimer);
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(src);
+        copied = true;
+      } catch {
+        // Shown on the button.
+      }
+      if (gone || press !== copyPress) return;
+      setIcon(copyButton, copied ? 'copied' : 'copyFailed', copied ? t('copied') : t('copyFailed'));
+      copyTimer = setTimeout(() => setIcon(copyButton, 'copy', t('copyUrl')), copied ? 1200 : 2500);
     });
 
     const pipButton = part('pip');
@@ -465,12 +482,22 @@ globalThis.SniffPlayerUI = (() => {
       action();
     });
 
+    // A player in a page is taken away and built again, each episode say: what it left on the page
+    // goes with it. Safe to call more than once.
+    function destroy() {
+      gone = true;
+      document.removeEventListener('fullscreenchange', showFullscreen);
+      clearTimeout(idleTimer);
+      clearTimeout(copyTimer);
+    }
+
     return {
       video,
       box,
       startPlaying,
       showError,
       setFilled,
+      destroy,
       /** choices: [{ value: String(level index), label }], best first. pick(index) switches. */
       setQualities(choices, pick) {
         if (choices.length < 2) return;

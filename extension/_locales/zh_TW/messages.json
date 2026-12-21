@@ -190,5 +190,11 @@
   },
   "sniffBlocked": {
     "message": "這個網頁無法使用 Sniff Player 播放。"
+  },
+  "sniffNotFound": {
+    "message": "Sniff Player 找不到這支影片的來源，先留給網站播放。"
+  },
+  "copyFailed": {
+    "message": "無法複製"
   }
 }

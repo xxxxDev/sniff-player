@@ -1,5 +1,5 @@
 import { localizePage, t } from './lib/i18n.js';
-import { displayName, formatDuration, formatSize, groupEntries, playerPath } from './lib/media.js';
+import { displayName, formatDuration, formatSize, listedVideos, playerPath } from './lib/media.js';
 
 localizePage();
 
@@ -45,7 +45,7 @@ function button(label, className, onClick) {
 }
 
 function render(entries, tab) {
-  const videos = groupEntries(entries);
+  const videos = listedVideos(entries);
   empty.hidden = videos.length > 0;
   list.replaceChildren(...videos.map((entry) => {
     const name = document.createElement('div');
@@ -59,10 +59,22 @@ function render(entries, tab) {
     info.className = 'info';
     info.append(name, meta);
 
+    // Copied only once the clipboard took it; otherwise the button says so and can be pressed again.
+    // Only the last press shows, and nothing on a button the list has been drawn again without.
     const copy = button(t('copy'), 'copy', async () => {
-      await navigator.clipboard.writeText(entry.url);
-      copy.textContent = t('copied');
-      setTimeout(() => { copy.textContent = t('copy'); }, 1200);
+      const press = (copy.press || 0) + 1;
+      copy.press = press;
+      clearTimeout(copy.timer);
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(entry.url);
+        copied = true;
+      } catch {
+        // Shown on the button.
+      }
+      if (press !== copy.press || !copy.isConnected) return;
+      copy.textContent = copied ? t('copied') : t('copyFailed');
+      copy.timer = setTimeout(() => { copy.textContent = t('copy'); }, copied ? 1200 : 2500);
     });
     const item = document.createElement('li');
     item.append(info, copy, button(t('play'), 'play', () => play(entry, tab.title)));

@@ -108,6 +108,7 @@ function resolve(uri, base) {
 }
 
 const MAX_CHILDREN = 300;
+const MAX_PARTS = 3000;
 export const MAX_URL_LENGTH = 4096;
 const MAX_TAB_BYTES = 256 * 1024;
 
@@ -120,6 +121,11 @@ export function parsePlaylist(text, baseUrl) {
     if (url && url.length <= MAX_URL_LENGTH && children.length < MAX_CHILDREN) children.push(url);
   };
   let pendingVariant = null;
+  const parts = [];
+  const inits = []; // Of the parts, the ones that only start a stream: no media of their own.
+  const addPart = (url) => {
+    if (url && url.length <= MAX_URL_LENGTH && parts.length < MAX_PARTS) parts.push(url);
+  };
   let durationSec = 0;
   let segments = 0;
   let ended = false;
@@ -141,6 +147,13 @@ export function parsePlaylist(text, baseUrl) {
     } else if (line.startsWith('#EXT-X-MEDIA:') || line.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
       const uri = attributes(line).URI;
       addChild(uri && resolve(uri, baseUrl));
+    } else if (line.startsWith('#EXT-X-MAP:')) {
+      const uri = attributes(line).URI;
+      const url = uri && resolve(uri, baseUrl);
+      addPart(url);
+      if (url && inits.length < MAX_CHILDREN) inits.push(url);
+    } else if (!line.startsWith('#')) {
+      addPart(resolve(line, baseUrl));
     } else if (line.startsWith('#EXTINF:')) {
       durationSec += parseFloat(line.slice(8)) || 0;
       segments += 1;
@@ -155,6 +168,9 @@ export function parsePlaylist(text, baseUrl) {
     segments,
     live: !ended,
     durationSec: ended ? Math.round(durationSec) : null,
+    // What it names to play, for telling which stream a page plays: never stored.
+    parts,
+    ...(inits.length ? { inits } : {}),
   };
 }
 
@@ -177,32 +193,128 @@ export function trimToBudget(entries, maxBytes = MAX_TAB_BYTES) {
   return kept;
 }
 
-function withoutQuery(url) {
+// Query fields that only ask a live stream for its latest part, as the HLS specification names
+// them, letter for letter, with the values it gives them. A playlist not known to be a video on
+// demand is the same playlist asked for with other values of these: a live one polled again comes
+// back with them before it is read. Under another spelling or value, or in a playlist read and
+// found to end, they may name another video.
+const LIVE_FIELDS = new Map([['_HLS_msn', /^\d+$/], ['_HLS_part', /^\d+$/], ['_HLS_skip', /^(YES|v2)$/]]);
+function liveField(part) {
+  const at = part.indexOf('=');
+  const rule = LIVE_FIELDS.get(at < 0 ? part : part.slice(0, at));
+  return !!rule && rule.test(at < 0 ? '' : part.slice(at + 1));
+}
+// Fields that carry a signature, the CDNs' and cloud storage's own. A URL signed afresh has a new one.
+const SIGNATURE_FIELDS = new Set([
+  'sig', 'signature', 'hdnts', 'hdnea', 'policy', 'auth_key', 'wssecret', 'txsecret',
+  'x-amz-signature', 'x-goog-signature',
+]);
+// Fields that go with a signature: when it was made, for how long, with which key. They change with
+// it, but alone they prove nothing: a site may name its videos by a time.
+const SIGNED_WITH = new Set([
+  'expires', 'expire', 'exp', 'key-pair-id', 'wstime', 'txtime',
+  'x-amz-algorithm', 'x-amz-credential', 'x-amz-date', 'x-amz-expires', 'x-amz-security-token',
+  'x-amz-signedheaders', 'x-goog-algorithm', 'x-goog-credential', 'x-goog-date', 'x-goog-expires',
+  'x-goog-signedheaders',
+]);
+
+function fieldName(part) {
+  let name = part.split('=')[0];
+  try {
+    name = decodeURIComponent(name.replace(/\+/g, ' '));
+  } catch {
+    // Left as written.
+  }
+  return name.toLowerCase();
+}
+
+function queryParts(url) {
   try {
     const parsed = new URL(url);
-    return parsed.origin + parsed.pathname;
+    return { base: parsed.origin + parsed.pathname, parts: parsed.search.slice(1).split('&').filter(Boolean) };
   } catch {
-    return url;
+    return null;
   }
 }
 
-/** Folds the playlists under a master into one row per video: masters first, then newest first. */
-export function groupEntries(entries) {
-  // Only from the same origin: an ad iframe must not hide the real video with a fake master.
-  const children = new Set();
+/**
+ * A playlist URL as compared with others: without its fragment and the fields that sign it or ask a
+ * live stream for its latest part. The other fields stay as written, in their order, repeated ones
+ * too. Only for comparing: the URL itself is kept.
+ */
+export function playlistKey(url) {
+  const query = queryParts(url);
+  if (!query) return url;
+  const kept = query.parts.filter((part) => {
+    const name = fieldName(part);
+    return !liveField(part) && !SIGNATURE_FIELDS.has(name) && !SIGNED_WITH.has(name);
+  });
+  return query.base + (kept.length ? `?${kept.join('&')}` : '');
+}
+
+/**
+ * Whether two playlist URLs are surely one playlist: the same, or, for a playlist known to be live,
+ * the same asked for its latest part. Nothing else: a signature that differs, with its time and the
+ * rest, may as well be another video's, which a site can sign as it signs this one. Two such rows
+ * stay two, each played as itself.
+ */
+export function sameRendition(a, b, { live = false } = {}) {
+  if (a === b) return true;
+  if (!live) return false;
+  const one = queryParts(a);
+  const other = queryParts(b);
+  if (!one || !other || one.base !== other.base) return false;
+  const asked = (parts) => parts.filter((part) => !liveField(part)).join('&');
+  return asked(one.parts) === asked(other.parts);
+}
+
+const pageOfEntry = (entry) => `${entry.documentId || ''}|${entry.referer}`;
+
+/**
+ * The one master a playlist plays as, of the same page, or null: the master that names this very URL,
+ * if only one does; with none naming it, the one master with a quality that is surely this playlist.
+ * Two masters naming it, or two qualities that may be it, and it stays itself.
+ */
+export function masterOf(entry, entries) {
+  if (entry.kind === 'master' || entry.kind === 'file') return null;
+  const masters = entries.filter((each) => each.kind === 'master' && each.url !== entry.url
+    && pageOfEntry(each) === pageOfEntry(entry) && each.children?.length);
+  const exact = masters.filter((each) => each.children.includes(entry.url));
+  if (exact.length) return exact.length === 1 ? exact[0] : null;
+  // Read and found to end: a video on demand. Not read yet: these exact fields are the live poll.
+  const live = entry.live !== false;
+  const near = masters.flatMap((each) => each.children.filter((child) => sameRendition(child, entry.url, { live })).map(() => each));
+  return near.length === 1 ? near[0] : null;
+}
+
+/**
+ * One group per video: a master with the playlists that play as it, or a playlist or file on its
+ * own. Masters first, then newest first. Only under a master of the same page, so that one page's
+ * list can't hide another's video, nor an ad iframe the real one.
+ */
+export function groupVideos(entries) {
+  const groups = new Map();
   for (const entry of entries) {
-    for (const child of entry.children || []) {
-      children.add(`${entry.referer}|${child}`);
-      children.add(`${entry.referer}|${withoutQuery(child)}`);
-    }
+    const head = masterOf(entry, entries) || entry;
+    if (!groups.has(head)) groups.set(head, { entry: head, members: [] });
+    groups.get(head).members.push(entry);
   }
-  return entries
-    .filter((entry) => {
-      if (entry.kind === 'master') return true;
-      return !children.has(`${entry.referer}|${entry.url}`)
-        && !children.has(`${entry.referer}|${withoutQuery(entry.url)}`);
-    })
-    .sort((a, b) => (b.kind === 'master') - (a.kind === 'master') || b.time - a.time);
+  return [...groups.values()]
+    .sort((a, b) => (b.entry.kind === 'master') - (a.entry.kind === 'master') || b.entry.time - a.entry.time);
+}
+
+/** One row per video, as above. */
+export function groupEntries(entries) {
+  return groupVideos(entries).map((group) => group.entry);
+}
+
+/**
+ * The rows the list shows, and the badge counts: one per video, and one per URL, since pages in two
+ * frames may have loaded the same one, each keeping its own row to play from.
+ */
+export function listedVideos(entries) {
+  const urls = new Set();
+  return groupEntries(entries).filter((entry) => !urls.has(entry.url) && urls.add(entry.url));
 }
 
 /** A row's name: the last two path parts, because index.m3u8 alone says nothing. */

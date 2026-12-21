@@ -64,7 +64,7 @@ function startHls(startPosition = -1) {
         await applyRequestRules();
         startHls(position);
       } catch (error) {
-        console.warn('Sniff Player: could not set the request rules', error);
+        console.warn('Sniff Player: could not set the request rules', error?.name || 'Error');
         showError(...SniffPlayerUI.networkMessage(t, data.response.code));
       }
       return;
@@ -101,7 +101,7 @@ function startDirect() {
         video.play().catch(() => {});
         return;
       } catch (error) {
-        console.warn('Sniff Player: could not set the request rules', error);
+        console.warn('Sniff Player: could not set the request rules', error?.name || 'Error');
       }
     }
     showError(t('errPlayTitle'), t('errFileDetail'));
@@ -171,7 +171,7 @@ if (!valid) {
   } catch (error) {
     // Without the rules a playlist could send your cookies anywhere, so don't play.
     protectedRequests = false;
-    console.warn('Sniff Player: could not set the request rules', error);
+    console.warn('Sniff Player: could not set the request rules', error?.name || 'Error');
     showError(t('errPlayTitle'), t('errRulesDetail'));
   }
   if (protectedRequests) {
