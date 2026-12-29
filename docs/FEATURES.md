@@ -14,7 +14,7 @@ A request made by a page's service worker isn't listed: it belongs to no tab, an
 
 ## The list
 
-- **One row per video.** Sniff Player reads each playlist it finds once, to learn which playlists are qualities of the same video and how long it runs. Rows with quality choices come first, then the newest.
+- **One row per video.** Sniff Player reads the playlists it finds, to learn which are qualities of the same video, how long it runs and which segments it has. It may read a playlist again when necessary. Rows with quality choices come first, then the newest.
 - **What a row shows.** The host, plus the number of qualities and the highest one, the length, a Live tag, or the file's format and size.
 - **Play or Copy.** Copy gives you the exact URL.
 - **Paste a URL.** The box under the list plays any m3u8 or video file link.
