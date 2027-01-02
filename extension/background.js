@@ -294,21 +294,21 @@ const inspected = new Map(); // By row id: its tab. Rows read, or queued to be r
 const partsOf = new Map(); // By row id: { urls, tabId, documentId }: those of its parts, and its page.
 const initsOf = new Map(); // By row id: those of its parts that only start the stream.
 const rowsOfPart = new Map(); // By part URL: the row ids naming it.
+// By row id, once its parts were learned and as long as it is on the list: { tabId, changed }, with
+// changed when it was read again and was something else.
+const learned = new Map();
 // A request is known by its number, the same through every redirect, and by its chain: the addresses
 // it went through or was sent on to, in an array that its hits share. One whose chain was dropped
-// midway to make room goes on with a new one: the number still tells that both are one request. A
-// hit with sent is only that it was sent on to there: it tells what the request leads to, and isn't
-// yet asking for it.
-const partHits = new Map(); // By row id: { hits: [{ url, time, documentId, requestId, chain, sent }], lost }.
+// midway to make room goes on with a new one: the number still tells that both are one request.
+// Where it was sent on to is in its chain only, no hit of its own: it isn't yet asking for it, and
+// may never get an answer there.
+const partHits = new Map(); // By row id: { hits: [{ url, time, documentId, requestId, chain }], lost }.
 // By tab: { pages, lost }, with pages by document: { list: [the same], lost }.
 const recentParts = new Map();
 const bareUrl = (url) => url.split('#')[0];
 
 // The list's oldest goes: when it came is the time before which they are no longer all known.
-function dropOldest(list, lost) {
-  const { sent, time } = list.shift();
-  return sent ? lost : Math.max(lost, time);
-}
+const dropOldest = (list, lost) => Math.max(lost, list.shift().time);
 
 function noteHit(rowId, asked) {
   const record = partHits.get(rowId) || { hits: [], lost: 0 };
@@ -359,12 +359,21 @@ function forgetParts(rowId) {
 // A row off the list. One whose parts only made room for others' is still on it, and stays read.
 function forgetRow(rowId) {
   forgetParts(rowId);
+  learned.delete(rowId);
   inspected.delete(rowId);
 }
 
+const sameUrls = (some, others) => some.size === others.size && [...some].every((url) => others.has(url));
 function learnParts(tabId, { id: rowId, documentId }, parts, inits = []) {
-  if (partsOf.has(rowId)) return;
-  const urls = [...new Set(parts.map(bareUrl))];
+  const named = new Set(parts.map(bareUrl));
+  const starts = new Set(inits.map(bareUrl));
+  const before = partsOf.get(rowId);
+  if (before && sameUrls(new Set(before.urls), named) && sameUrls(initsOf.get(rowId) || new Set(), starts)) return;
+  // Read again, it names others: what was noted under the old ones goes with them. The page may go
+  // on with the copy it has, though: that it plays none of this stream can't be told any more.
+  learned.set(rowId, { tabId, changed: learned.has(rowId) });
+  forgetParts(rowId);
+  const urls = [...named];
   const size = urls.reduce((sum, url) => sum + url.length, 0);
   // The oldest go first; a playlist naming more than all of it may hold is left unread.
   if (size > MAX_PART_CHARS) return;
@@ -373,7 +382,7 @@ function learnParts(tabId, { id: rowId, documentId }, parts, inits = []) {
   }
   partChars += size;
   partsOf.set(rowId, { urls, tabId, documentId });
-  if (inits.length) initsOf.set(rowId, new Set(inits.map(bareUrl)));
+  if (starts.size) initsOf.set(rowId, starts);
   for (const url of urls) {
     if (!rowsOfPart.has(url)) rowsOfPart.set(url, new Set());
     rowsOfPart.get(url).add(rowId);
@@ -381,10 +390,7 @@ function learnParts(tabId, { id: rowId, documentId }, parts, inits = []) {
   // Parts asked for while the playlist was being read: the page needs no wait for that.
   const tab = recentParts.get(tabId);
   const recent = tab?.pages.get(documentId);
-  const record = partHits.get(rowId) || { hits: [], lost: 0 };
-  partHits.set(rowId, record);
-  record.lost = Math.max(record.lost, (recent || tab)?.lost || 0);
-  const named = new Set(urls);
+  partHits.set(rowId, { hits: [], lost: (recent || tab)?.lost || 0 });
   for (const each of recent?.list || []) if (named.has(each.url)) noteHit(rowId, each);
 }
 
@@ -395,30 +401,36 @@ function notePart(details, contentType) {
   if (details.tabId < 0 || !['xmlhttprequest', 'media', 'other'].includes(details.type)) return;
   if (details.statusCode !== 200 && details.statusCode !== 206) return;
   if (NOT_PARTS.test((contentType || '').trim())) return;
-  noteAsked(details, redirects.get(details.requestId) || { chain: [] });
+  noteAsked(details, redirects.get(details.requestId)?.chain || []);
 }
-const takeOut = (list, each) => { if (list?.includes(each)) list.splice(list.indexOf(each), 1); };
+// Only that page's rows: another tab or frame may play the same stream, each on its own.
+const rowsNaming = (url, tabId, documentId) => [...rowsOfPart.get(url) || []].filter((rowId) => {
+  const row = partsOf.get(rowId);
+  return row.tabId === tabId && row.documentId === documentId;
+});
 function noteAsked({
   tabId, url: address, timeStamp: time, documentId, requestId,
-}, redirect, sent = false) {
+}, chain) {
   if (closedTabs.has(tabId)) return;
   const url = bareUrl(address);
-  const { chain, next } = redirect;
   chain.push(url);
   const asked = {
-    url, time, documentId, requestId, chain, sent,
+    url, time, documentId, requestId, chain,
   };
-  // Where it was sent on to, now asked for: one note of it, not two.
-  if (next?.url === url) {
-    takeOut(recentParts.get(tabId)?.pages.get(documentId)?.list, next);
-    for (const rowId of rowsOfPart.get(url) || []) takeOut(partHits.get(rowId)?.hits, next);
-  }
-  redirect.next = sent ? asked : null;
   noteRecent(tabId, asked);
-  // Only for that page's rows: another tab or frame may play the same stream, each on its own.
-  for (const rowId of rowsOfPart.get(url) || []) {
-    const row = partsOf.get(rowId);
-    if (row.tabId === tabId && row.documentId === documentId) noteHit(rowId, asked);
+  for (const rowId of rowsNaming(url, tabId, documentId)) noteHit(rowId, asked);
+}
+// Where a request is sent on to: known of it, in every chain it has, but no request of its own. It
+// takes no room, so any number sent on and never answered pushes out nothing the page did ask for.
+function noteSentOn({
+  tabId, redirectUrl, documentId, requestId,
+}, chain) {
+  const url = bareUrl(redirectUrl);
+  chain.push(url);
+  const own = [recentParts.get(tabId)?.pages.get(documentId)?.list,
+    ...rowsNaming(url, tabId, documentId).map((rowId) => partHits.get(rowId)?.hits)];
+  for (const each of own.flatMap((list) => list || [])) {
+    if (each.requestId === requestId && !each.chain.includes(url)) each.chain.push(url);
   }
 }
 // A part the page asked for that is sent on elsewhere: asked for all the same, under the address its
@@ -426,13 +438,13 @@ function noteAsked({
 // playlist was read yet, as the answers are. A playlist may name both addresses: they are kept
 // together, by request, until it ends, so that one request never passes for two.
 const PART_REQUESTS = { urls: ['<all_urls>'], types: ['xmlhttprequest', 'media', 'other'] };
-const redirects = new Map(); // By request: { tabId, chain, next }, with next the note of where it was sent on to.
+const redirects = new Map(); // By request: { tabId, chain }.
 const MAX_CHAINS = 1000;
 chrome.webRequest.onBeforeRedirect.addListener((details) => {
   if (details.tabId < 0 || details.initiator === SELF_INITIATOR || closedTabs.has(details.tabId)) return;
   const redirect = redirects.get(details.requestId) || { tabId: details.tabId, chain: [] };
   // An address too long to keep is left out; where it is sent on to still counts.
-  if (details.url.length <= MAX_URL_LENGTH) noteAsked(details, redirect);
+  if (details.url.length <= MAX_URL_LENGTH) noteAsked(details, redirect.chain);
   // Sent on to another extension's own file, by one that blocks ads say, it is answered there: the
   // browser tells of no answer and no end.
   if (!/^https?:/i.test(details.redirectUrl)) {
@@ -441,7 +453,7 @@ chrome.webRequest.onBeforeRedirect.addListener((details) => {
   }
   // Where it is sent on to belongs to it from now on: its answer may be yet to come, never come, or
   // come after this was dropped to make room.
-  if (details.redirectUrl.length <= MAX_URL_LENGTH) noteAsked({ ...details, url: details.redirectUrl }, redirect, true);
+  if (details.redirectUrl.length <= MAX_URL_LENGTH) noteSentOn(details, redirect.chain);
   redirects.set(details.requestId, redirect);
   if (redirects.size > MAX_CHAINS) redirects.delete(redirects.keys().next().value);
 }, PART_REQUESTS);
@@ -460,7 +472,7 @@ function askedForParts(entry, documentId, lo, hi) {
   if (!partsOf.has(entry.id)) return 'unknown';
   const inits = initsOf.get(entry.id) || new Set();
   const record = partHits.get(entry.id) || { hits: [], lost: 0 };
-  const then = record.hits.filter((hit) => !hit.sent && hit.documentId === documentId && hit.time >= lo && hit.time < hi);
+  const then = record.hits.filter((hit) => hit.documentId === documentId && hit.time >= lo && hit.time < hi);
   // Each request once, with every address known of it, however many chains they are in.
   const asked = [...new Set(then.map((hit) => hit.requestId))]
     .map((requestId) => record.hits.filter((hit) => hit.requestId === requestId).flatMap((hit) => hit.chain))
@@ -469,7 +481,7 @@ function askedForParts(entry, documentId, lo, hi) {
   const apart = asked.some((one, at) => asked.slice(at + 1).some((other) => !other.some((url) => one.includes(url))));
   if (apart) return 'yes';
   if (then.length) return 'unknown';
-  return record.lost >= lo ? 'unknown' : 'no';
+  return record.lost >= lo || learned.get(entry.id)?.changed ? 'unknown' : 'no';
 }
 
 // A video file's request that was redirected: the first address the page asked for, by request,
@@ -630,7 +642,8 @@ async function inspectOne(tabId, entry) {
 // or its tab closed, leaves nothing in memory. One that couldn't be saved is tried again a few times,
 // a little later: the browser not finding the tab, or not writing, for a moment doesn't mean that the
 // tab closed. After that the row, if it is still there, is read again the next time the page asks for
-// its playlist. Parts learned meanwhile stay: they are right, and tell what the page plays.
+// its playlist. Parts learned meanwhile stay: they are right, and tell what the page plays, until a
+// later reading names others, or is of no stream's parts at all.
 const READING_TRIES = 3;
 async function saveReading(tabId, entry, reading, left = READING_TRIES) {
   const rowId = entry.id;
@@ -638,6 +651,10 @@ async function saveReading(tabId, entry, reading, left = READING_TRIES) {
   const kept = await updateTab(tabId, (entries) => {
     if (!entries.some((item) => item.id === rowId)) return entries;
     if (parts) learnParts(tabId, entry, parts, inits);
+    else {
+      if (learned.has(rowId)) learned.set(rowId, { tabId, changed: true });
+      forgetParts(rowId);
+    }
     return entries.map((item) => (item.id === rowId ? { ...item, ...info } : item));
   });
   if (kept !== null || closedTabs.has(tabId)) return;
@@ -1021,7 +1038,8 @@ async function swapHere(tabId, sender, {
       // asked for, early or polled, is no proof: a page may read one it never plays.
       const videos = groupVideos(fromPage.filter((entry) => entry.kind !== 'file'));
       const verdicts = videos.map((group) => {
-        const each = group.members.filter((entry) => entry.kind !== 'master')
+        // A master names no parts; one that was a stream itself before may still be played as that.
+        const each = group.members.filter((entry) => entry.kind !== 'master' || learned.get(entry.id)?.changed)
           .map((entry) => askedForParts(entry, sender.documentId, lo, hi));
         if (each.includes('yes')) return 'yes';
         return each.includes('unknown') ? 'unknown' : 'no';
@@ -1281,7 +1299,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     tabLocks.delete(tabId);
     for (const map of [badgeTries, badgeTurns, shownLists]) map.delete(tabId);
     for (const [rowId, tab] of inspected) if (tab === tabId) forgetRow(rowId);
-    for (const [rowId, row] of partsOf) if (row.tabId === tabId) forgetRow(rowId);
+    for (const [rowId, row] of learned) if (row.tabId === tabId) forgetRow(rowId);
   });
   chrome.declarativeNetRequest.getSessionRules().then((rules) => (
     chrome.declarativeNetRequest.updateSessionRules({
