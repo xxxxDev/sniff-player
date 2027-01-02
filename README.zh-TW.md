@@ -81,7 +81,7 @@ Sniff Player 沒有伺服器，也沒有使用分析，不會傳任何資料給�
 
 ## 第三方元件
 
-播放器使用 [hls.js](https://github.com/video-dev/hls.js) 1.7.3，採 Apache License 2.0。授權文字在 [extension/vendor](extension/vendor)。
+播放器使用 [hls.js](https://github.com/video-dev/hls.js) 1.7.5，採 Apache License 2.0。授權文字在 [extension/vendor](extension/vendor)。
 
 ## 參與貢獻
 

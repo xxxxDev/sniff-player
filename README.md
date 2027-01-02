@@ -81,7 +81,7 @@ Sniff Player has no server and no analytics, and it sends nothing to its authors
 
 ## Third-party
 
-The player is built on [hls.js](https://github.com/video-dev/hls.js) 1.7.3, under the Apache License 2.0. Its licenses are in [extension/vendor](extension/vendor).
+The player is built on [hls.js](https://github.com/video-dev/hls.js) 1.7.5, under the Apache License 2.0. Its licenses are in [extension/vendor](extension/vendor).
 
 ## Contributing
 
